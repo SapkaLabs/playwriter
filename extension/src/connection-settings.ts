@@ -56,32 +56,49 @@ export function routeName(route: Route, server?: ServerChoice): string {
 
 export type ConnectionRequest =
   | { kind: 'status' }
-  | { kind: 'select'; route: Route }
-  | { kind: 'select-server'; id: string | null }
-  | { kind: 'connect'; target: ConnectionTarget }
+  | { kind: 'select'; expectedRevision: string; route: Route }
+  | { kind: 'select-server'; expectedRevision: string; id: string | null }
+  | { kind: 'connect'; expectedRevision: string; target: ConnectionTarget }
   | { kind: 'disconnect' }
   | { kind: 'copy-connection' }
 
 export type LocalConnection =
   | { kind: 'disconnected' }
   | { kind: 'connecting' }
-  | { kind: 'connected'; scope: 'tab' | 'browser'; tabs: number }
+  | { kind: 'connected'; scope: 'tab' | 'browser'; unavailable?: number; tabs: number }
   | { kind: 'reconnecting' }
   | { kind: 'disconnecting' }
 
 export type ActiveConnection =
   | LocalConnection
-  | { kind: 'transition'; name: string; phase: 'connecting' | 'disconnecting' }
+  | {
+      kind: 'transition'
+      name: string
+      phase: 'connecting' | 'disconnecting'
+      cancellable: boolean
+      descriptorReady: boolean
+    }
   | { kind: 'remote'; route: RemoteRoute; scope: 'tab'; online: boolean }
-  | { kind: 'remote'; route: 'hosted'; scope: 'browser'; online: boolean; tabs: number }
-  | { kind: 'remote'; route: 'tailcat'; scope: 'browser'; online: boolean; tabs: number; server: ServerChoice }
+  | { kind: 'remote'; route: 'hosted'; scope: 'browser'; online: boolean; unavailable?: number; tabs: number }
+  | {
+      kind: 'remote'
+      route: 'tailcat'
+      scope: 'browser'
+      online: boolean
+      unavailable?: number
+      tabs: number
+      phase: 'starting' | 'ready' | 'connected' | 'disconnected' | 'relay-unavailable'
+      server: ServerChoice
+    }
 
 type PendingSelection = { route: Route; tailcatServerId: string | null }
-type StoredPreferences =
+type StoredPreferences = { revision: number } & (
   | ({ v: 1 } & PendingSelection)
   | ({ v: 2; legacyPublic: CustomServerReference | null } & PendingSelection)
+)
 
 type Preferences = {
+  revision: string
   pending: PendingSelection
   servers: ServerChoice[]
 }
@@ -142,6 +159,7 @@ function parseServerChoice(value: unknown): ServerChoice | undefined {
 function parseActiveConnection(value: unknown): ActiveConnection | undefined {
   if (!isRecord(value)) return
   const { kind, scope, tabs, route, online, phase, name } = value
+  const unavailable = isRevision(value.unavailable) ? value.unavailable : 0
   switch (kind) {
     case 'disconnected':
     case 'connecting':
@@ -149,20 +167,34 @@ function parseActiveConnection(value: unknown): ActiveConnection | undefined {
     case 'disconnecting':
       return { kind }
     case 'connected':
-      if ((scope === 'tab' || scope === 'browser') && isRevision(tabs)) return { kind, scope, tabs }
+      if ((scope === 'tab' || scope === 'browser') && isRevision(tabs)) return { kind, scope, tabs, unavailable }
       return
     case 'transition':
       if ((phase === 'connecting' || phase === 'disconnecting') && typeof name === 'string') {
-        return { kind, name, phase }
+        return {
+          kind,
+          name,
+          phase,
+          cancellable: value.cancellable === true,
+          descriptorReady: value.descriptorReady === true,
+        }
       }
       return
     case 'remote':
       if (typeof online !== 'boolean' || (route !== 'hosted' && route !== 'tailcat')) return
       if (scope === 'tab') return { kind, route, scope, online }
       if (scope !== 'browser' || !isRevision(tabs)) return
-      if (route === 'hosted') return { kind, route, scope, online, tabs }
+      if (route === 'hosted') return { kind, route, scope, online, tabs, unavailable }
       const server = parseServerChoice(value.server)
-      if (server) return { kind, route, scope, online, tabs, server }
+      if (
+        server &&
+        (phase === 'starting' ||
+          phase === 'ready' ||
+          phase === 'connected' ||
+          phase === 'disconnected' ||
+          phase === 'relay-unavailable')
+      )
+        return { kind, route, scope, online, tabs, unavailable, phase, server }
   }
 }
 
@@ -172,9 +204,15 @@ export function parseConnectionStatusReply(value: unknown): Extract<ConnectionRe
       return { kind: 'error', message: value.message }
     }
     if (value.kind === 'status' && typeof value.error === 'string' && isRecord(value.preferences)) {
-      const { pending, servers } = value.preferences
+      const { pending, servers, revision } = value.preferences
       const connection = parseActiveConnection(value.connection)
-      if (connection && isRecord(pending) && Array.isArray(servers) && isRoute(pending.route)) {
+      if (
+        connection &&
+        typeof revision === 'string' &&
+        isRecord(pending) &&
+        Array.isArray(servers) &&
+        isRoute(pending.route)
+      ) {
         const { route, tailcatServerId } = pending
         const choices = servers.map(parseServerChoice)
         if (
@@ -183,7 +221,7 @@ export function parseConnectionStatusReply(value: unknown): Extract<ConnectionRe
         ) {
           return {
             kind: 'status',
-            preferences: { pending: { route, tailcatServerId }, servers: choices },
+            preferences: { revision, pending: { route, tailcatServerId }, servers: choices },
             connection,
             error: value.error,
           }
@@ -238,6 +276,8 @@ function parseTarget(value: unknown): ConnectionTarget | undefined {
 
 export function parseConnectionRequest(value: unknown): ConnectionRequest | undefined {
   if (!value || typeof value !== 'object' || !('kind' in value)) return
+  const expectedRevision =
+    'expectedRevision' in value && typeof value.expectedRevision === 'string' && value.expectedRevision
   switch (value.kind) {
     case 'status':
     case 'disconnect':
@@ -245,15 +285,16 @@ export function parseConnectionRequest(value: unknown): ConnectionRequest | unde
       return { kind: value.kind }
     case 'connect': {
       const target = 'target' in value && parseTarget(value.target)
-      if (target) return { kind: 'connect', target }
+      if (target && expectedRevision) return { kind: 'connect', target, expectedRevision }
       break
     }
     case 'select':
-      if ('route' in value && isRoute(value.route)) return { kind: 'select', route: value.route }
+      if (expectedRevision && 'route' in value && isRoute(value.route))
+        return { kind: 'select', route: value.route, expectedRevision }
       break
     case 'select-server':
-      if ('id' in value && (isProfileId(value.id) || value.id === null)) {
-        return { kind: 'select-server', id: value.id }
+      if (expectedRevision && 'id' in value && (isProfileId(value.id) || value.id === null)) {
+        return { kind: 'select-server', id: value.id, expectedRevision }
       }
   }
 }
@@ -283,10 +324,12 @@ function parseSelection(value: unknown): StoredPreferences | undefined {
   if (!('route' in value) || !isRoute(value.route) || !('tailcatServerId' in value)) return
   if (value.tailcatServerId !== null && !isProfileId(value.tailcatServerId)) return
   const { route, tailcatServerId } = value
-  if (value.v === 1) return { v: 1, route, tailcatServerId }
+  const revision = 'revision' in value ? value.revision : 0
+  if (!isRevision(revision)) throw new ConfigurationError('CONFIG_INVALID', 'Invalid saved connection revision')
+  if (value.v === 1) return { v: 1, revision, route, tailcatServerId }
   if (value.v !== 2 || !('legacyPublic' in value)) return
   const legacyPublic = value.legacyPublic === null ? null : parseCustomServer(value.legacyPublic)
-  if (legacyPublic !== undefined) return { v: 2, route, tailcatServerId, legacyPublic }
+  if (legacyPublic !== undefined) return { v: 2, revision, route, tailcatServerId, legacyPublic }
 }
 
 export const tailcatProfiles = new ProfileStore({
@@ -339,23 +382,31 @@ async function loadPreferences() {
 
 let preferenceQueue: Promise<unknown> = Promise.resolve()
 
-function serialPreferences<T>(work: () => Promise<T>): Promise<T> {
+export function serialPreferences<T>(work: () => Promise<T>): Promise<T> {
   const result = preferenceQueue.then(work)
   preferenceQueue = result.catch(() => {})
   return result
 }
 
 async function saveSelection({ pending, legacyPublic, saved }: Awaited<ReturnType<typeof loadPreferences>>) {
+  const changed = saved && (saved.route !== pending.route || saved.tailcatServerId !== pending.tailcatServerId)
+  const revision = (saved?.revision ?? 0) + (changed ? 1 : 0)
   const value: StoredPreferences =
-    legacyPublic === undefined ? { v: 1, ...pending } : { v: 2, ...pending, legacyPublic }
+    legacyPublic === undefined ? { v: 1, revision, ...pending } : { v: 2, revision, ...pending, legacyPublic }
   if (saved?.v !== value.v || saved.route !== pending.route || saved.tailcatServerId !== pending.tailcatServerId) {
     await chrome.storage.local.set({ [CONNECTION_SETTINGS_KEY]: value })
   }
+  return revision
 }
 
 export function getConnectionPreferences(request: ConnectionRequest) {
   return serialPreferences(async () => {
     const state = await loadPreferences()
+    if ('expectedRevision' in request && request.expectedRevision !== String(state.saved?.revision ?? 0))
+      throw new ConfigurationError(
+        'CONFIG_CONFLICT',
+        'The selected connection changed. Review the current settings and try again.',
+      )
     const { pending, custom } = state
     const servers: ServerSnapshot[] = [
       PUBLIC_TAILCAT,
@@ -372,11 +423,14 @@ export function getConnectionPreferences(request: ConnectionRequest) {
       }
       pending.tailcatServerId = request.id
     }
-    await saveSelection(state)
+    const selectionRevision = await saveSelection(state)
     const selected = servers.find((server) =>
       server.kind === 'public' ? pending.tailcatServerId === null : server.id === pending.tailcatServerId,
     )
-    return { preferences: { pending, servers: servers.map(serverChoice) }, selected }
+    return {
+      preferences: { revision: String(selectionRevision), pending, servers: servers.map(serverChoice) },
+      selected,
+    }
   })
 }
 

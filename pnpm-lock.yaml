@@ -554,6 +554,9 @@ importers:
       '@strada.sh/sdk':
         specifier: ^0.10.0
         version: 0.10.0(@opentelemetry/api@1.9.1)(better-auth@1.7.2(@opentelemetry/api@1.9.1)(drizzle-kit@1.0.0-beta.22)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vitest@4.1.11))(vite@8.2.2(@types/node@24.13.3)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.1))
+      '@streamparser/json':
+        specifier: 0.0.26
+        version: 0.0.26
       '@xmorse/playwright-core':
         specifier: workspace:^
         version: link:../playwright/packages/playwright-core
@@ -4030,6 +4033,9 @@ packages:
         optional: true
       vite:
         optional: true
+
+  '@streamparser/json@0.0.26':
+    resolution: {integrity: sha512-46597LNFI+MFdUnzX2QJWwmdTRdq0XVD+vVNJTtGVzIrnCuhG9pFo1OAzbNBqci8UJgk/X5KJZ6LcV+y7PTuDQ==}
 
   '@stylistic/eslint-plugin@5.10.0':
     resolution: {integrity: sha512-nPK52ZHvot8Ju/0A4ucSX1dcPV2/1clx0kLcH5wDmrE4naKso7TUC/voUyU1O9OTKTrR6MYip6LP0ogEMQ9jPQ==}
@@ -11410,6 +11416,8 @@ snapshots:
       '@opentelemetry/api': 1.9.1
       better-auth: 1.7.2(@opentelemetry/api@1.9.1)(drizzle-kit@1.0.0-beta.22)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vitest@4.1.11)
       vite: 8.2.2(@types/node@24.13.3)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.1)
+
+  '@streamparser/json@0.0.26': {}
 
   '@stylistic/eslint-plugin@5.10.0(eslint@9.39.4(jiti@2.7.0))':
     dependencies:

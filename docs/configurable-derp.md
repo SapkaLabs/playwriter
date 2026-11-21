@@ -47,6 +47,12 @@ still handshaking. Another controller cannot take over. If a dead controller's
 stream has not yet been detected, Stop and Start releases it and creates fresh
 connection information.
 
+Both runtimes match JSON routing keys by exact case. For duplicate keys the last value wins.
+Unknown fields are ignored, including numeric metadata outside the float64 range.
+Routing numbers must be finite integers within their field limits. A missing or null DERPPort
+uses 443. Other recognized node fields reject null. Host labels accept ASCII letters, digits
+and internal hyphens. The normalized hostname is lowercase.
+
 ## CLI
 
 The developer bundle retains the historical `dist/public-derp` output directory
@@ -66,9 +72,12 @@ playwriter-tailcat connect --descriptor <private-json-file>
 playwriter-tailcat disconnect --connection <local-connection-id>
 ```
 
-Descriptor-only connect needs no matching saved profile. Optional `--profile`
-or `--derp-map-url` asserts an exact normalized URL match; using both or
-conflicting with the descriptor fails before transport startup. Saved selection
+Public Tailcat accepts a descriptor alone. For a custom map, supply the trusted
+map URL with `--derp-map-url` or select its saved profile with `--profile`.
+This approves fetching that HTTPS map and dialing its selected region before
+the encrypted share authenticates. Verify the operator separately. The map
+digest checks that the bytes match the descriptor. A mismatch stops Connect.
+Saved selection
 never overrides a descriptor. No environment variable chooses the remote server;
 inherited `TAILCAT_DERPMAP_URL` is stripped. Profile edits affect future commands,
 never an existing connection. CLI disconnect does not revoke browser sharing.

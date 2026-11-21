@@ -51,6 +51,7 @@
     "@modelcontextprotocol/sdk": "^1.30.0",
     "@playwriter/patchright-core": "workspace:^",
     "@strada.sh/sdk": "^0.10.0",
+    "@streamparser/json": "0.0.26",
     "@xmorse/playwright-core": "workspace:^",
     "acorn": "^8.15.0",
     "ajv": "^8.20.0",

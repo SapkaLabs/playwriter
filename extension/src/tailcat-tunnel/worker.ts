@@ -1,6 +1,7 @@
 // The only browser transport owner. Terminating this dedicated worker destroys keys and netstack.
 import { MAX_CHUNK } from 'playwriter/src/tailcat-tunnel/protocol'
-import { freezeMap } from 'playwriter/src/tailcat-tunnel/map'
+import { isRecord } from 'playwriter/src/tailcat-tunnel/config'
+import { freezeMap, MAX_MAP_BYTES } from 'playwriter/src/tailcat-tunnel/map'
 
 type Conn = { port: number; read(): Promise<Uint8Array | null>; write(bytes: Uint8Array): Promise<void>; close(): void }
 declare const self: {
@@ -15,7 +16,7 @@ declare const self: {
 }
 
 let connection: Conn | null = null
-let listener: { close(): void } | null = null
+let listener: { addr: string; close(): void } | null = null
 let generation = 0
 const reply = (id: number, result: unknown) => self.postMessage({ id, result })
 const sockets = new Set<WebSocket>()
@@ -60,10 +61,24 @@ let cut = false
 }
 
 self.onmessage = async ({ data }) => {
+  if (!isRecord(data) || typeof data.id !== 'number' || !Number.isSafeInteger(data.id) || data.id <= 0) {
+    self.postMessage({ fatal: 'Invalid worker request' })
+    return
+  }
   const { id, action } = data
   try {
     if (action === 'start') {
       const config = data.configuration
+      if (
+        !isRecord(config) ||
+        typeof config.mapJSON !== 'string' ||
+        config.mapJSON.length > MAX_MAP_BYTES ||
+        typeof config.derpMapURL !== 'string' ||
+        typeof config.derpMapSha256 !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(config.derpMapSha256) ||
+        typeof config.regionId !== 'number'
+      )
+        throw new Error('Invalid map configuration')
       const validated = await freezeMap(new TextEncoder().encode(config.mapJSON), config.derpMapURL, {
         expectedHash: config.derpMapSha256,
         regionId: config.regionId,
@@ -72,9 +87,9 @@ self.onmessage = async ({ data }) => {
         self.onTailcatReady = ok
       })
       // No upstream demo code or remote executable scripts are used.
-      importScripts(data.assetRoot + 'wasm_exec.js')
+      importScripts(new URL('/tailcat/wasm_exec.js', globalThis.location.href).href)
       const go = new self.Go()
-      const response = await fetch(data.assetRoot + 'main.wasm')
+      const response = await fetch(new URL('/tailcat/main.wasm', globalThis.location.href).href)
       if (!response.ok) throw new Error('Packaged WASM is unavailable')
       const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), go.importObject)
       void go.run(instance).then(
@@ -94,14 +109,19 @@ self.onmessage = async ({ data }) => {
         },
       })
       // privateKeyJSON intentionally never crosses the worker seam.
-      reply(id, { addr: (listener as unknown as { addr: string }).addr })
+      reply(id, { addr: listener.addr })
     } else if (action === 'read') {
       if (!connection || data.generation !== generation) throw new Error('Connection generation is closed')
       const bytes = await connection.read()
       if (bytes && bytes.length > MAX_CHUNK) throw new Error('Native read exceeds 64 KiB')
       self.postMessage({ id, result: bytes }, bytes ? [bytes.buffer as ArrayBuffer] : [])
     } else if (action === 'write') {
-      if (!connection || data.generation !== generation || data.bytes.length > MAX_CHUNK)
+      if (
+        !connection ||
+        data.generation !== generation ||
+        !(data.bytes instanceof Uint8Array) ||
+        data.bytes.length > MAX_CHUNK
+      )
         throw new Error('Invalid connection write')
       await connection.write(data.bytes)
       reply(id, null)
@@ -125,6 +145,6 @@ self.onmessage = async ({ data }) => {
     } else throw new Error('Unknown worker command')
   } catch {
     // Tailcat errors can contain addresses. Export only stage names across this seam.
-    self.postMessage({ id, error: `Tailcat ${action} failed` })
+    self.postMessage({ id, error: 'Tailcat worker request failed' })
   }
 }

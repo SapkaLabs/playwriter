@@ -20,6 +20,7 @@ function element<T extends Element>(selector: string, type: { new (): T }): T {
 const status = element('.status', HTMLElement)
 const state = element('#state', HTMLElement)
 const detail = element('#detail', HTMLElement)
+const unavailable = element('#unavailable', HTMLElement)
 const routes = element('fieldset', HTMLFieldSetElement)
 const serverChoice = element('#server-choice', HTMLLabelElement)
 const server = element('#server', HTMLSelectElement)
@@ -43,6 +44,8 @@ const labels = {
 } satisfies Record<LocalConnection['kind'], string>
 let serverOptionsKey = ''
 let pendingTarget: ConnectionTarget | undefined
+let preferencesRevision = ''
+let confirmedRevision = ''
 let pendingName = 'Local'
 let activeName = 'Local'
 let confirmedTarget: ConnectionTarget | undefined
@@ -54,6 +57,7 @@ function setText(element: HTMLElement, text: string): void {
 
 function render(reply: Extract<ConnectionReply, { kind: 'status' }>): void {
   const { connection, preferences } = reply
+  preferencesRevision = preferences.revision
   const { route, tailcatServerId } = preferences.pending
   const selected = preferences.servers.find((item) =>
     item.kind === 'public' ? tailcatServerId === null : item.id === tailcatServerId,
@@ -71,6 +75,16 @@ function render(reply: Extract<ConnectionReply, { kind: 'status' }>): void {
     (route !== 'tailcat' || (selected && 'server' in connection && sameServer(selected, connection.server)))
   if (connection.kind === 'transition') {
     showProgress(connection.phase, connection.name)
+  } else if (connection.kind === 'remote' && connection.route === 'tailcat' && connection.scope === 'browser') {
+    status.dataset.state = connection.phase
+    const labels = {
+      starting: 'Starting',
+      ready: 'Ready for a controller',
+      connected: 'Controller connected',
+      disconnected: 'Controller disconnected',
+      'relay-unavailable': 'Relay unavailable',
+    }
+    setText(state, activeName + ': ' + labels[connection.phase])
   } else if (connection.kind === 'remote') {
     status.dataset.state = connection.online
       ? 'connected'
@@ -91,8 +105,14 @@ function render(reply: Extract<ConnectionReply, { kind: 'status' }>): void {
     'tabs' in connection
       ? connection.tabs
         ? `${connection.tabs} attached ${connection.tabs === 1 ? 'tab' : 'tabs'}`
-        : 'No eligible tabs'
+        : connection.unavailable
+          ? 'No attached tabs'
+          : 'No eligible tabs'
       : '',
+  )
+  setText(
+    unavailable,
+    'unavailable' in connection && connection.unavailable ? `${connection.unavailable} unavailable or unknown` : '',
   )
   setText(
     pending,
@@ -104,9 +124,15 @@ function render(reply: Extract<ConnectionReply, { kind: 'status' }>): void {
   )
   setText(error, requestError || reply.error)
   disconnect.hidden = connection.kind === 'disconnected' || connection.kind === 'connecting'
-  disconnect.disabled = busy
-  copyConnection.hidden = connection.kind !== 'remote' || !browserScope || !connection.online
-  setText(copyConnection, activeRoute === 'tailcat' ? 'Copy connection information' : 'Copy CLI command')
+  disconnect.disabled = busy && !(connection.kind === 'transition' && connection.cancellable)
+  copyConnection.hidden =
+    connection.kind === 'transition'
+      ? !connection.descriptorReady
+      : connection.kind !== 'remote' || !browserScope || !connection.online
+  setText(
+    copyConnection,
+    activeRoute === 'tailcat' || connection.kind === 'transition' ? 'Copy connection information' : 'Copy CLI command',
+  )
   if (copyConnection.hidden) setText(copyState, '')
   routes.disabled = busy
   connect.disabled = busy || !pendingTarget || Boolean(sameTarget)
@@ -132,7 +158,7 @@ function showProgress(phase: 'connecting' | 'disconnecting', name: string): void
   setText(state, `${phase === 'connecting' ? 'Connecting to' : 'Disconnecting from'} ${name}…`)
 }
 
-let changePending = false
+let changePending: Exclude<ConnectionRequest, { kind: 'status' }> | undefined
 let revision = 0
 
 async function request(request: ConnectionRequest): Promise<void> {
@@ -145,20 +171,24 @@ async function request(request: ConnectionRequest): Promise<void> {
     if (reply.kind === 'error') {
       requestError = reply.message
       setText(error, requestError)
+      if (request.kind !== 'status') await refreshStatus()
     } else if (reply.kind === 'status') render(reply)
   } catch {
     if (current === revision) setText(error, 'Could not load Connection settings. Try again.')
   }
 }
 
+const refreshStatus = () => request({ kind: 'status' })
+
 async function change(action: Exclude<ConnectionRequest, { kind: 'status' }>): Promise<void> {
-  if (changePending) return
-  changePending = true
+  if (changePending && action.kind !== 'disconnect') return
+  changePending = action
   requestError = ''
   try {
     connect.disabled = true
     routes.disabled = true
-    disconnect.disabled = true
+    disconnect.disabled = !(action.kind === 'connect' && action.target.route !== 'local')
+    if (!disconnect.disabled) disconnect.hidden = false
     if (action.kind === 'connect' || action.kind === 'disconnect') {
       showProgress(
         action.kind === 'connect' ? 'connecting' : 'disconnecting',
@@ -171,20 +201,23 @@ async function change(action: Exclude<ConnectionRequest, { kind: 'status' }>): P
     }
     await request(action)
   } finally {
-    changePending = false
+    if (changePending === action) changePending = undefined
   }
 }
 
 for (const input of routeInputs) {
   input.onchange = () => {
-    if (input.checked && isRoute(input.value)) void change({ kind: 'select', route: input.value })
+    if (input.checked && isRoute(input.value))
+      void change({ kind: 'select', route: input.value, expectedRevision: preferencesRevision })
   }
 }
-server.onchange = () => void change({ kind: 'select-server', id: server.value || null })
+server.onchange = () =>
+  void change({ kind: 'select-server', id: server.value || null, expectedRevision: preferencesRevision })
 connect.onclick = () => {
   const target = pendingTarget
   if (!target) return
   if (target.route !== 'local') {
+    confirmedRevision = preferencesRevision
     confirmedTarget = target
     const credential = target.route === 'tailcat' ? 'private connection information' : 'private CLI command'
     setText(shareTitle, `Share browser through ${pendingName}`)
@@ -195,17 +228,18 @@ connect.onclick = () => {
     confirmation.returnValue = ''
     confirmation.showModal()
   } else {
-    void change({ kind: 'connect', target })
+    void change({ kind: 'connect', target, expectedRevision: preferencesRevision })
   }
 }
 confirmation.onclose = () => {
   const target = confirmedTarget
   confirmedTarget = undefined
-  if (confirmation.returnValue === 'share' && target) void change({ kind: 'connect', target })
+  if (confirmation.returnValue === 'share' && target)
+    void change({ kind: 'connect', target, expectedRevision: confirmedRevision })
 }
 disconnect.onclick = () => void change({ kind: 'disconnect' })
 copyConnection.onclick = async () => {
-  if (changePending) return
+  if (copyConnection.hidden) return
   try {
     const reply = parseConnectionCopyReply(
       await chrome.runtime.sendMessage({
@@ -226,6 +260,20 @@ copyConnection.onclick = async () => {
 }
 
 void request({ kind: 'status' })
-setInterval(() => {
-  if (!document.hidden && !changePending) void request({ kind: 'status' })
+setInterval(async () => {
+  if (document.hidden) return
+  const pending = changePending
+  if (!pending) return refreshStatus()
+  if (pending.kind !== 'connect' || pending.target.route === 'local') return
+  try {
+    const reply = parseConnectionStatusReply(
+      await chrome.runtime.sendMessage({
+        action: 'connectionSettings',
+        request: { kind: 'status' } satisfies ConnectionRequest,
+      }),
+    )
+    if (pending === changePending && reply.kind === 'status' && reply.connection.kind === 'transition') render(reply)
+  } catch {
+    // The foreground Connect request reports its own failure.
+  }
 }, 1000)

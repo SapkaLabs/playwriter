@@ -58,37 +58,66 @@ export type ProfileMutation = {
   name?: string
   derpMapURL?: string
 }
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+function revision(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
 export function validateProfiles(value: unknown): Profiles {
-  const data = value as Profiles
-  const validRevision = (n: number) => Number.isSafeInteger(n) && n >= 0
+  const invalid = () =>
+    new ConfigurationError('CONFIG_INVALID', 'Saved profile configuration is invalid; it was not reset')
   if (
-    !data ||
-    data.v !== 1 ||
-    !validRevision(data.revision) ||
-    !Array.isArray(data.profiles) ||
-    data.profiles.length > 256
+    !isRecord(value) ||
+    value.v !== 1 ||
+    !revision(value.revision) ||
+    !Array.isArray(value.profiles) ||
+    value.profiles.length > 256
   )
-    throw new ConfigurationError('CONFIG_INVALID', 'Saved profile configuration is invalid; it was not reset')
+    throw invalid()
   const ids = new Set<string>(),
     names = new Set<string>()
-  for (const p of data.profiles) {
+  const profiles: ServerProfile[] = []
+  for (const item of value.profiles) {
     if (
-      !p ||
-      typeof p.id !== 'string' ||
-      !/^[a-f0-9-]{16,64}$/.test(p.id) ||
-      ids.has(p.id) ||
-      !validRevision(p.revision) ||
-      p.name !== profileName(p.name) ||
-      p.derpMapURL !== mapURL(p.derpMapURL) ||
-      names.has(p.name.toLowerCase())
+      !isRecord(item) ||
+      typeof item.id !== 'string' ||
+      !/^[a-f0-9-]{16,64}$/.test(item.id) ||
+      ids.has(item.id) ||
+      !revision(item.revision)
     )
-      throw new ConfigurationError('CONFIG_INVALID', 'Saved profile configuration is invalid; it was not reset')
-    ids.add(p.id)
-    names.add(p.name.toLowerCase())
+      throw invalid()
+    const name = profileName(item.name),
+      derpMapURL = mapURL(item.derpMapURL)
+    if (item.name !== name || item.derpMapURL !== derpMapURL || names.has(name.toLowerCase())) throw invalid()
+    ids.add(item.id)
+    names.add(name.toLowerCase())
+    profiles.push({ id: item.id, name, derpMapURL, revision: item.revision })
   }
-  if (data.selectedProfileId !== null && !ids.has(data.selectedProfileId))
+  const { selectedProfileId } = value
+  if (selectedProfileId !== null && (typeof selectedProfileId !== 'string' || !ids.has(selectedProfileId)))
     throw new ConfigurationError('CONFIG_INVALID', 'Selected profile does not exist')
-  return structuredClone(data)
+  return { v: 1, revision: value.revision, profiles, selectedProfileId }
+}
+
+export function parseProfileMutation(value: unknown): ProfileMutation {
+  const invalid = () => new ConfigurationError('CONFIG_INVALID', 'Invalid server edit')
+  if (!isRecord(value) || !revision(value.expectedRevision)) throw invalid()
+  const { action, expectedRevision, id } = value
+  if (action === 'add')
+    return { action, expectedRevision, name: profileName(value.name), derpMapURL: mapURL(value.derpMapURL) }
+  if (action === 'select' && id === null) return { action, expectedRevision, id }
+  if (typeof id !== 'string' || !/^[a-f0-9-]{16,64}$/.test(id)) throw invalid()
+  if (action === 'select' || action === 'remove') return { action, expectedRevision, id }
+  if (action === 'edit')
+    return {
+      action,
+      expectedRevision,
+      id,
+      name: value.name === undefined ? undefined : profileName(value.name),
+      derpMapURL: value.derpMapURL === undefined ? undefined : mapURL(value.derpMapURL),
+    }
+  throw invalid()
 }
 export function findProfile(data: Profiles, reference?: string | null): ServerProfile {
   // IDs are authoritative. An editable name that happens to equal another
@@ -134,7 +163,7 @@ export class ProfileStore {
   read(): Promise<Profiles> {
     return this.serial(() => this.load())
   }
-  update(change: ProfileMutation): Promise<Profiles> {
+  update(change: ProfileMutation, beforeSave?: () => Promise<void>): Promise<Profiles> {
     return this.serial(async () => {
       const data = await this.load()
       if (change.expectedRevision !== data.revision)
@@ -160,6 +189,10 @@ export class ProfileStore {
         }
       } else throw new ConfigurationError('CONFIG_INVALID', 'Unknown profile action')
       data.revision++
+      if (beforeSave) {
+        validateProfiles(data)
+        await beforeSave()
+      }
       await this.save(data)
       return structuredClone(data)
     })

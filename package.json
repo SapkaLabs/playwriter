@@ -9,8 +9,9 @@
     "cli": "pnpm --filter playwriter cli",
     "build": "pnpm --filter playwriter --filter mcp-extension build",
     "reload": "pnpm --filter playwriter build && tsx playwriter/src/cli.ts serve restart && pnpm --filter mcp-extension reload",
+    "release:check-extension-change": "node scripts/check-extension-change.mjs",
     "release:check-cli-version": "tsx scripts/check-extension-cli-version.ts",
-    "release": "pnpm release:check-cli-version && pnpm --filter playwriter build && rm -f playwriter-*.zip && cd extension && PRODUCTION=true PLAYWRITER_EXTENSION_DIST=dist-release pnpm build && cd dist-release && zip -r ../../playwriter-$(node -p \"require('../manifest.json').version\").zip . && cd ../.. && realpath playwriter-$(node -p \"require('./extension/manifest.json').version\").zip | pbcopy && open 'https://chrome.google.com/webstore/devconsole/a379d569-9533-44e4-9749-0368f6dbf878/jfeammnjpkecdekppnclgkkffahnhfhe/edit/package'",
+    "release": "pnpm release:check-extension-change && pnpm release:check-cli-version && pnpm --filter playwriter build && rm -f playwriter-*.zip && cd extension && PRODUCTION=true PLAYWRITER_EXTENSION_DIST=dist-release pnpm build && cd dist-release && zip -r ../../playwriter-$(node -p \"require('../manifest.json').version\").zip . && cd ../.. && realpath playwriter-$(node -p \"require('./extension/manifest.json').version\").zip | pbcopy && open 'https://chrome.google.com/webstore/devconsole/a379d569-9533-44e4-9749-0368f6dbf878/jfeammnjpkecdekppnclgkkffahnhfhe/edit/package'",
     "bootstrap": "node scripts/bootstrap.mjs",
     "patchright:build": "cd patchright-playwriter && bash utils/rebuild_local_package.sh",
     "playwright:build": "node playwright/packages/playwright-core/build.mjs"

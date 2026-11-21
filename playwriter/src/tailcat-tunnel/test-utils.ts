@@ -12,11 +12,14 @@ import { connectTailcat } from './controller.js'
 export const tailcatTestsEnabled = process.env.PLAYWRITER_TAILCAT_TESTS === '1'
 export async function setupTailcatTest(options: { extensionDirectory?: string } = {}) {
   const root = resolve('..')
+  const testBundle = process.env.PLAYWRITER_TAILCAT_TEST_BUNDLE
+  const nativeName = process.platform === 'win32' ? 'tailcat.exe' : 'tailcat'
   const nativePath =
     process.env.TAILCAT_NATIVE ||
-    join(root, 'tmp/tailcat-assets', process.platform === 'win32' ? 'tailcat.exe' : 'tailcat')
+    (testBundle ? resolve(testBundle, 'controller/tailcat', nativeName) : join(root, 'tmp/tailcat-assets', nativeName))
   const profile = await mkdtemp(join(tmpdir(), 'playwriter-derp-lifecycle-'))
-  const extensionDirectory = options.extensionDirectory || join(root, 'extension/dist-tailcat')
+  const extensionDirectory =
+    options.extensionDirectory || (testBundle ? resolve(testBundle, 'extension') : join(root, 'extension/dist-tailcat'))
   const fixture = await startTailcatFixture()
   const sentinel = createServer((_request, response) => response.end('healthy sentinel'))
   let rejected = 0
@@ -138,7 +141,11 @@ export async function setupTailcatTest(options: { extensionDirectory?: string } 
         '-e',
         code,
       ],
-      { timeout: timeout + 10_000, maxBuffer: 32 * 1024, env: { ...process.env, PLAYWRITER_TELEMETRY: '0' } },
+      {
+        timeout: timeout + 10_000,
+        maxBuffer: 32 * 1024,
+        env: { ...process.env, PLAYWRITER_TELEMETRY: '0', PLAYWRITER_TOKEN: connection.relayToken },
+      },
     )
   return {
     fixture,

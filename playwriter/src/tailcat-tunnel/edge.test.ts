@@ -11,6 +11,7 @@ import { promisify } from 'node:util'
 import { connectTailcat } from './controller.js'
 import { writeFile, readFile } from 'node:fs/promises'
 import { mkdir } from 'node:fs/promises'
+import { fetchDERPMap } from './map.js'
 import { startTailcatFixture } from './fixture.js'
 import { FramedStream, PUBLIC_DERP_MAP, MAX_CHUNK } from './protocol.js'
 
@@ -21,7 +22,15 @@ it.runIf(process.env.PLAYWRITER_TAILCAT_TESTS === '1')(
     const root = resolve('..')
     const nativePath =
       process.env.TAILCAT_NATIVE ||
-      join(root, 'tmp/tailcat-assets', process.platform === 'win32' ? 'tailcat.exe' : 'tailcat')
+      join(
+        process.env.PLAYWRITER_TAILCAT_TEST_BUNDLE
+          ? resolve(process.env.PLAYWRITER_TAILCAT_TEST_BUNDLE, 'controller/tailcat')
+          : join(root, 'tmp/tailcat-assets'),
+        process.platform === 'win32' ? 'tailcat.exe' : 'tailcat',
+      )
+    const extensionDirectory = process.env.PLAYWRITER_TAILCAT_TEST_BUNDLE
+      ? resolve(process.env.PLAYWRITER_TAILCAT_TEST_BUNDLE, 'extension')
+      : join(root, 'extension/dist-tailcat')
     const fixtureServer = await startTailcatFixture()
     const profile = await mkdtemp(join(tmpdir(), 'playwriter-derp-edge-'))
     const sentinel = createServer((_req, res) => {
@@ -39,8 +48,8 @@ it.runIf(process.env.PLAYWRITER_TAILCAT_TESTS === '1')(
       headless: false,
       ignoreDefaultArgs: ['--disable-extensions'],
       args: [
-        `--disable-extensions-except=${join(root, 'extension/dist-tailcat')}`,
-        `--load-extension=${join(root, 'extension/dist-tailcat')}`,
+        `--disable-extensions-except=${extensionDirectory}`,
+        `--load-extension=${extensionDirectory}`,
         '--no-first-run',
         '--no-default-browser-check',
       ],
@@ -84,18 +93,31 @@ it.runIf(process.env.PLAYWRITER_TAILCAT_TESTS === '1')(
         port: 1,
         derpMapURL: PUBLIC_DERP_MAP,
       })
-      native = spawn(nativePath, ['--key=new', `--derpmap-url=${PUBLIC_DERP_MAP}`, descriptor.addr, '1'], {
-        windowsHide: true,
-        env: { ...process.env, LOCALAPPDATA: profile, APPDATA: profile },
-        stdio: ['pipe', 'pipe', 'pipe'],
+      const map = await fetchDERPMap(PUBLIC_DERP_MAP, {
+        expectedHash: descriptor.derpMapSha256,
+        regionId: descriptor.regionId,
       })
+      native = spawn(
+        join(nativePath, '..', process.platform === 'win32' ? 'tailcat-launcher.exe' : 'tailcat-launcher'),
+        ['--config-stdin'],
+        {
+          windowsHide: true,
+          env: { ...process.env, LOCALAPPDATA: profile, APPDATA: profile },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        },
+      )
+      const privateConfig = Buffer.from(JSON.stringify({ ...map, map: undefined, addr: descriptor.addr }))
+      const prefix = Buffer.alloc(4)
+      prefix.writeUInt32BE(privateConfig.length)
+      native.stdin!.write(prefix)
+      native.stdin!.write(privateConfig)
       const messages: any[] = []
       const errors: Error[] = []
       const framed = new FramedStream({
         write: (bytes) =>
           new Promise((ok, fail) => native!.stdin!.write(bytes, (error) => (error ? fail(error) : ok()))),
-        onMessage: async (json) => {
-          messages.push(JSON.parse(json))
+        onMessage: async (_packet, message) => {
+          messages.push(message)
         },
         onError: (error) => {
           errors.push(error)
@@ -153,15 +175,21 @@ it.runIf(process.env.PLAYWRITER_TAILCAT_TESTS === '1')(
           [
             '--import',
             'tsx',
-            'src/cli.ts',
-            '--host',
-            ready.host,
-            '-s',
-            ready.session,
+            'src/tailcat-tunnel/cli.ts',
+            'execute',
+            '--connection',
+            ready.connection,
             '-e',
             'console.log(await context.pages()[0].title())',
           ],
-          { timeout: 30_000, env: { ...process.env, PLAYWRITER_TELEMETRY: '0' } },
+          {
+            timeout: 30_000,
+            env: {
+              ...process.env,
+              PLAYWRITER_TELEMETRY: '0',
+              PLAYWRITER_TAILCAT_REGISTRY: join(profile, 'connections'),
+            },
+          },
         )
         expect(read.stdout).toContain('DERP fixture')
         const disconnected = await promisify(execFile)(
@@ -201,19 +229,30 @@ it.runIf(process.env.PLAYWRITER_TAILCAT_TESTS === '1')(
             '-e',
             'state.page = context.pages().find(p => p.url().endsWith("/fixture")); console.log(await state.page.title())',
           ],
-          { timeout: 30_000, env: { ...process.env, PLAYWRITER_TELEMETRY: '0' } },
+          {
+            timeout: 30_000,
+            env: { ...process.env, PLAYWRITER_TELEMETRY: '0', PLAYWRITER_TOKEN: controller.relayToken },
+          },
         )
         expect(command.stdout).toContain('DERP fixture')
         expect(controller.extensionId).toMatch(/^remote:/)
         expect(new Set([19987, controller.relayPort, controller.adapterPort, fixtureServer.port]).size).toBe(4)
         expect(await deniedUpgrade('ws://127.0.0.1:19987/extension')).toBe(403)
         expect(await deniedUpgrade(controller.host.replace('http:', 'ws:') + '/extension')).toBe(403)
-        const registrations = (await (await fetch(controller.host + '/extensions/status')).json()) as {
+        const registrations = (await (
+          await fetch(controller.host + '/extensions/status', {
+            headers: { Authorization: 'Bearer ' + controller.relayToken },
+          })
+        ).json()) as {
           extensions: Array<{ extensionId: string; stableKey: string }>
         }
         expect(registrations.extensions.map((entry) => entry.stableKey)).toEqual([controller.extensionId])
         expect(registrations.extensions.every((entry) => entry.extensionId.startsWith('remote_'))).toBe(true)
-        const localStatus = (await (await fetch(controller.host + '/extension/status')).json()) as {
+        const localStatus = (await (
+          await fetch(controller.host + '/extension/status', {
+            headers: { Authorization: 'Bearer ' + controller.relayToken },
+          })
+        ).json()) as {
           connected: boolean
         }
         expect(localStatus.connected).toBe(false)
@@ -257,7 +296,11 @@ it.runIf(process.env.PLAYWRITER_TAILCAT_TESTS === '1')(
                 '-e',
                 code,
               ],
-              { timeout: 40_000, maxBuffer: 16 * 1024, env: { ...process.env, PLAYWRITER_TELEMETRY: '0' } },
+              {
+                timeout: 40_000,
+                maxBuffer: 16 * 1024,
+                env: { ...process.env, PLAYWRITER_TELEMETRY: '0', PLAYWRITER_TOKEN: controller.relayToken },
+              },
             )
             completed = true
             return result
@@ -349,7 +392,10 @@ it.runIf(process.env.PLAYWRITER_TAILCAT_TESTS === '1')(
               '-e',
               'console.log(await state.page.title())',
             ],
-            { timeout: 40_000, env: { ...process.env, PLAYWRITER_TELEMETRY: '0' } },
+            {
+              timeout: 40_000,
+              env: { ...process.env, PLAYWRITER_TELEMETRY: '0', PLAYWRITER_TOKEN: controller.relayToken },
+            },
           ),
         ).rejects.toThrow()
         await expect.poll(() => controller.isTerminal(), { timeout: 5000 }).toBe(true)
@@ -374,7 +420,10 @@ it.runIf(process.env.PLAYWRITER_TAILCAT_TESTS === '1')(
               '-e',
               'console.log((await context.pages()[0].title()))',
             ],
-            { timeout: 30_000, env: { ...process.env, PLAYWRITER_TELEMETRY: '0' } },
+            {
+              timeout: 30_000,
+              env: { ...process.env, PLAYWRITER_TELEMETRY: '0', PLAYWRITER_TOKEN: recovered.relayToken },
+            },
           )
           expect(read.stdout).toContain('DERP fixture')
         } finally {

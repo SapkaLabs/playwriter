@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest'
 import { ProfileStore, mapURL, findProfile } from './config.js'
 import { fetchDERPMap } from './map.js'
+import { connectTailcat } from './controller.js'
 import { descriptorConfiguration, validateSessionHello } from './descriptor.js'
 import { readFileSync } from 'node:fs'
 import { validateMap } from './map.js'
@@ -116,9 +117,14 @@ it('does not reset corrupt storage or accept a stale competing selection', async
   })
   const initial = await store.read()
   const first = store.update({ action: 'select', id: null, expectedRevision: initial.revision })
-  const second = store.update({ action: 'select', id: initial.selectedProfileId, expectedRevision: initial.revision })
+  const revoke = vi.fn(async () => {})
+  const second = store.update(
+    { action: 'select', id: initial.selectedProfileId, expectedRevision: initial.revision },
+    revoke,
+  )
   await first
   await expect(second).rejects.toThrow('CONFIG_CONFLICT')
+  expect(revoke).not.toHaveBeenCalled()
   expect((await store.read()).selectedProfileId).toBeNull()
 })
 
@@ -201,7 +207,7 @@ it.each([301, 302, 307, 308])('refuses redirect %s without contacting its destin
   expect(requests).toEqual(['https://map.example/map'])
 })
 
-it('rejects mismatching explicit server and forged authenticated session metadata', () => {
+it('checks custom map approval before network access and validates authenticated session metadata', async () => {
   const descriptor = {
     v: 2 as const,
     transport: 'playwriter-tailcat' as const,
@@ -212,7 +218,17 @@ it('rejects mismatching explicit server and forged authenticated session metadat
     derpMapSha256: '2'.repeat(64),
     regionId: 900,
   }
-  expect(descriptorConfiguration(descriptor)).toEqual(descriptor)
+  const network = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected fixture network request'))
+  try {
+    await expect(
+      connectTailcat({ descriptor, nativePath: 'unused-runtime/tailcat', stateDirectory: 'unused-state' }),
+    ).rejects.toThrow('SERVER_APPROVAL_REQUIRED')
+    expect(network).not.toHaveBeenCalled()
+  } finally {
+    network.mockRestore()
+  }
+  expect(descriptorConfiguration({ ...descriptor, obsolete: true })).toEqual(descriptor)
+  expect(() => descriptorConfiguration({ ...descriptor, shareId: [descriptor.shareId] })).toThrow('DESCRIPTOR_INVALID')
   expect(() => descriptorConfiguration(descriptor, 'https://other.example/map')).toThrow('SERVER_MISMATCH')
   expect(() => validateSessionHello(descriptor, undefined)).toThrow('SESSION_MISMATCH')
   expect(() =>
@@ -267,4 +283,25 @@ it('rejects a cancelled fetch even if its valid body arrives after revocation', 
   abort.abort()
   release(new Response(mapFixture))
   await rejected
+})
+
+it('rejects a stale mutation before its grant-revocation callback', async () => {
+  let stored: unknown
+  const store = new ProfileStore({
+    read: async () => stored,
+    write: async (value) => {
+      stored = value
+    },
+  })
+  const first = await store.read()
+  const selected = first.profiles[0].id
+  await store.update({ action: 'edit', expectedRevision: first.revision, id: selected, name: 'New name' })
+  let revocations = 0
+  await expect(
+    store.update({ action: 'remove', expectedRevision: first.revision, id: selected }, async () => {
+      revocations++
+    }),
+  ).rejects.toMatchObject({ code: 'CONFIG_CONFLICT' })
+  expect(revocations).toBe(0)
+  expect((await store.read()).profiles[0].name).toBe('New name')
 })

@@ -120,5 +120,9 @@
       }
     },
     "valid": false
-  }
+  },
+  {"name":"ASCII host normalized","body":{"Regions":{"900":{"RegionID":900,"Nodes":[{"RegionID":900,"Name":"node","HostName":"RELAY-A.EXAMPLE","DERPPort":8443}]}}},"valid":true},
+  {"name":"ignore large metadata numbers","body":{"Regions":{"900":{"RegionID":900,"Nodes":[{"RegionID":900,"Name":"node","HostName":"relay-a.example","DERPPort":8443,"ignored":1e400}]}}},"valid":true},
+  {"name":"last exact duplicate wins","body":{"Regions":{"900":{"RegionID":900,"Nodes":[{"RegionID":900,"Name":"node","HostName":"unused.example","DERPPort":8443 ,"HostName":"relay-a.example"}]}}},"valid":true},
+  {"name":"Unicode fold is not ASCII","body":{"Regions":{"900":{"RegionID":900,"Nodes":[{"RegionID":900,"Name":"node","HostName":"relay-ſ.example","DERPPort":8443}]}}},"valid":false}
 ]

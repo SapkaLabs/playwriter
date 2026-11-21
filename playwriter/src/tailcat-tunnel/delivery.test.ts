@@ -1,7 +1,7 @@
 import { it, expect } from 'vitest'
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { cp, mkdtemp, rm, writeFile, mkdir, readFile } from 'node:fs/promises'
+import { cp, mkdtemp, rm, writeFile, mkdir, readFile, readdir, rename, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setupTailcatTest, tailcatTestsEnabled } from './test-utils.js'
@@ -76,6 +76,24 @@ it.runIf(tailcatTestsEnabled && process.env.PLAYWRITER_TAILCAT_DELIVERY === '1')
       expect(descriptor.v).toBe(2)
       await test.control.getByRole('button', { name: 'Copy connection information' }).click()
       await writeFile(descriptorPath, JSON.stringify(descriptor), { mode: 0o600 })
+      const run = promisify(execFile)
+      const failedStartup = await run(
+        process.execPath,
+        [
+          join(relocated, 'tailcat-bin.js'),
+          'connect',
+          '--descriptor',
+          descriptorPath,
+          '--native',
+          join(test.profile, 'missing-native'),
+        ],
+        { cwd: relocated, env, windowsHide: true, timeout: 15000 },
+      ).then(
+        () => false,
+        () => true,
+      )
+      expect(failedStartup).toBe(true)
+      expect(await readdir(env.PLAYWRITER_TAILCAT_REGISTRY)).toEqual([])
       child = spawn(
         process.execPath,
         [join(relocated, 'tailcat-bin.js'), 'connect', '--descriptor', descriptorPath, '--listen', '127.0.0.1:0'],
@@ -85,45 +103,110 @@ it.runIf(tailcatTestsEnabled && process.env.PLAYWRITER_TAILCAT_DELIVERY === '1')
         controllerStderr = (controllerStderr + data.toString()).slice(-8192)
       })
       let stdout = ''
-      const ready = await new Promise<{ host: string; session: string; connection: string; command: string }>(
-        (ok, reject) => {
-          const timer = setTimeout(() => reject(new Error('Relocated controller never became ready')), 90_000)
-          child!.once('error', () => {
+      const ready = await new Promise<{
+        host: string
+        session: string
+        connection: string
+        command: string
+        adapterPid: number
+        nativePid: number
+        relayPid: number
+      }>((ok, reject) => {
+        const timer = setTimeout(() => reject(new Error('Relocated controller never became ready')), 90_000)
+        child!.once('error', () => {
+          clearTimeout(timer)
+          reject(new Error('Relocated controller failed to start'))
+        })
+        child!.once('exit', () => {
+          clearTimeout(timer)
+          reject(new Error('Relocated controller exited before readiness'))
+        })
+        child!.stdout!.on('data', (data) => {
+          stdout += String(data)
+          if (stdout.length > 32768) {
             clearTimeout(timer)
-            reject(new Error('Relocated controller failed to start'))
-          })
-          child!.once('exit', () => {
+            reject(new Error('Unexpected controller output'))
+            return
+          }
+          const newline = stdout.indexOf('\n')
+          if (newline >= 0) {
             clearTimeout(timer)
-            reject(new Error('Relocated controller exited before readiness'))
-          })
-          child!.stdout!.on('data', (data) => {
-            stdout += String(data)
-            if (stdout.length > 32768) {
-              clearTimeout(timer)
-              reject(new Error('Unexpected controller output'))
-              return
+            try {
+              ok(JSON.parse(stdout.slice(0, newline)))
+            } catch {
+              reject(new Error('Invalid controller readiness'))
             }
-            const newline = stdout.indexOf('\n')
-            if (newline >= 0) {
-              clearTimeout(timer)
-              try {
-                ok(JSON.parse(stdout.slice(0, newline)))
-              } catch {
-                reject(new Error('Invalid controller readiness'))
-              }
-            }
+          }
+        })
+      })
+      for (const path of ['/cli/sessions', '/json/version', '/extensions/status', '/cdp/fixture']) {
+        expect((await fetch(ready.host + path)).status).toBe(401)
+      }
+      expect(
+        (
+          await fetch(ready.host + '/cli/execute', {
+            method: 'POST',
+            headers: { authorization: 'Bearer invalid-fixture-token', 'content-type': 'application/json' },
+            body: '{}',
           })
-        },
-      )
-      expect(ready.command).toContain('--timeout 30000')
-      const run = promisify(execFile)
+        ).status,
+      ).toBe(401)
+      expect(ready.command).toContain('execute --connection ' + ready.connection)
+      const registryFile = join(env.PLAYWRITER_TAILCAT_REGISTRY, ready.connection + '.json')
+      const firstToken: string = JSON.parse(await readFile(registryFile, 'utf8')).relayToken
+      expect((stdout + controllerStderr).includes(firstToken)).toBe(false)
+      expect((stdout + controllerStderr).includes(descriptor.addr)).toBe(false)
+      // Inspect only our four owned processes. Assertions print booleans, never
+      // a command line, a descriptor, or a credential.
+      const ids = [child.pid, ready.adapterPid, ready.nativePid, ready.relayPid]
+      const commands =
+        process.platform === 'win32'
+          ? await run(
+              'powershell.exe',
+              [
+                '-NoProfile',
+                '-NonInteractive',
+                '-Command',
+                `
+            foreach ($ownedId in $env:FIXTURE_PROCESS_IDS.Split(',')) {
+              $process = Get-CimInstance Win32_Process -Filter ("ProcessId=" + [int]$ownedId)
+              if (!$process.CommandLine) { exit 1 }
+              $process.CommandLine
+            }`,
+              ],
+              { env: { ...env, FIXTURE_PROCESS_IDS: ids.join(',') }, windowsHide: true },
+            )
+          : await run('ps', ['-ww', '-p', ids.join(','), '-o', 'command='])
+      expect(commands.stdout.trim().split(/\r?\n/).length).toBeGreaterThanOrEqual(new Set(ids).size)
+      for (const secret of [descriptor.addr, firstToken]) expect(commands.stdout.includes(secret)).toBe(false)
+      if (process.platform === 'win32') {
+        const acl = await run(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            `
+          $acl = [IO.File]::GetAccessControl($env:FIXTURE_REGISTRY_FILE)
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $rules = @($acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]))
+          if ($rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid) { exit 1 }
+        `,
+          ],
+          { env: { ...env, FIXTURE_REGISTRY_FILE: registryFile }, windowsHide: true },
+        )
+        expect(acl.stderr).toBe('')
+      } else {
+        expect((await stat(registryFile)).mode & 0o777).toBe(0o600)
+        expect((await stat(env.PLAYWRITER_TAILCAT_REGISTRY)).mode & 0o777).toBe(0o700)
+      }
       const execute = async (code: string) => {
         const started = performance.now()
         let completed = false
         try {
           const result = await run(
             process.execPath,
-            [join(relocated, 'bin.js'), '--host', ready.host, '-s', ready.session, '--timeout', '30000', '-e', code],
+            [join(relocated, 'tailcat-bin.js'), 'execute', '--connection', ready.connection, '-e', code],
             { cwd: relocated, env, windowsHide: true, timeout: 40_000, maxBuffer: 8192 },
           )
           completed = true
@@ -201,6 +284,52 @@ it.runIf(tailcatTestsEnabled && process.env.PLAYWRITER_TAILCAT_DELIVERY === '1')
       await expect
         .poll(() => test.control.getByRole('button', { name: 'Stop sharing', exact: true }).isEnabled())
         .toBe(true)
+      expect(await readdir(env.PLAYWRITER_TAILCAT_REGISTRY)).toEqual([])
+      const runs = join(test.profile, 'runs')
+      expect((await readdir(runs, { recursive: true })).some((path) => /transport-.*\.json$/.test(path))).toBe(false)
+      // Disconnect leaves the grant available to a fresh run.
+      child = spawn(process.execPath, [join(relocated, 'tailcat-bin.js'), 'connect', '--descriptor', descriptorPath], {
+        cwd: relocated,
+        env,
+        windowsHide: true,
+        stdio: ['ignore', 'ignore', 'ignore'],
+      })
+      await expect
+        .poll(async () => (await readdir(env.PLAYWRITER_TAILCAT_REGISTRY)).length, { timeout: 80_000 })
+        .toBe(1)
+      const [warm] = await readdir(env.PLAYWRITER_TAILCAT_REGISTRY)
+      expect(warm).not.toBe(ready.connection + '.json')
+      const warmEntry = JSON.parse(await readFile(join(env.PLAYWRITER_TAILCAT_REGISTRY, warm), 'utf8'))
+      expect(warmEntry.relayToken === firstToken).toBe(false)
+      expect(
+        (await fetch(warmEntry.host + '/cli/sessions', { headers: { authorization: 'Bearer ' + firstToken } })).status,
+      ).toBe(401)
+      const warmId = warm.slice(0, -5)
+      const warmRead = await run(
+        process.execPath,
+        [
+          join(relocated, 'tailcat-bin.js'),
+          'execute',
+          '--connection',
+          warmId,
+          '-e',
+          'console.log(await context.pages()[0].title())',
+        ],
+        { env, cwd: relocated },
+      )
+      expect(warmRead.stdout.length).toBeGreaterThan(0)
+      if (process.platform === 'win32') {
+        await run(process.execPath, [join(relocated, 'tailcat-bin.js'), 'disconnect', '--connection', warmId], {
+          env,
+          cwd: relocated,
+        })
+      } else {
+        const terminated = new Promise<number | null>((resolve) => child!.once('exit', resolve))
+        child.kill('SIGTERM')
+        expect(await terminated).toBe(0)
+      }
+      expect(await readdir(env.PLAYWRITER_TAILCAT_REGISTRY)).toEqual([])
+      expect((await readdir(runs, { recursive: true })).some((path) => /transport-.*\.json$/.test(path))).toBe(false)
       await test.stop()
       expect(await test.control.getByRole('status').textContent()).toBe('stopped')
       await report('passed')
@@ -216,4 +345,73 @@ it.runIf(tailcatTestsEnabled && process.env.PLAYWRITER_TAILCAT_DELIVERY === '1')
     }
   },
   300_000,
+)
+
+it.runIf(tailcatTestsEnabled && process.env.PLAYWRITER_TAILCAT_DELIVERY === '1')(
+  'reports a registry deletion failure after stopping the owned processes',
+  async () => {
+    const bundle = resolve('../dist/public-derp')
+    const test = await setupTailcatTest({ extensionDirectory: join(bundle, 'extension') })
+    const cli = join(bundle, 'controller/tailcat-bin.js')
+    const registry = join(test.profile, 'registry'),
+      moved = join(test.profile, 'client-registry')
+    const env = { ...process.env, PLAYWRITER_TELEMETRY: '0', PLAYWRITER_TAILCAT_REGISTRY: registry }
+    let child: ReturnType<typeof spawn> | undefined
+    try {
+      const descriptor = await test.start()
+      const descriptorFile = join(test.profile, 'descriptor.json')
+      await writeFile(descriptorFile, JSON.stringify(descriptor), { mode: 0o600 })
+      child = spawn(process.execPath, [cli, 'connect', '--descriptor', descriptorFile], {
+        env,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      const exited = new Promise<number | null>((resolve, reject) => {
+        child!.once('exit', resolve)
+        child!.once('error', reject)
+      })
+      let output = '',
+        errors = ''
+      child.stdout!.on('data', (chunk) => {
+        output = (output + chunk).slice(-8192)
+      })
+      child.stderr!.on('data', (chunk) => {
+        errors = (errors + chunk).slice(-8192)
+      })
+      await expect.poll(() => output.includes('\n'), { timeout: 90000 }).toBe(true)
+      const ready = JSON.parse(output.trim())
+      const file = ready.connection + '.json'
+      const privateValues = JSON.parse(await readFile(join(registry, file), 'utf8'))
+      // Keep the client's original entry private. A directory at the supervisor's
+      // original file path makes unlink fail consistently on all three systems.
+      await rename(registry, moved)
+      await mkdir(join(registry, file), { recursive: true, mode: 0o700 })
+      const disconnect = await promisify(execFile)(
+        process.execPath,
+        [cli, 'disconnect', '--connection', ready.connection],
+        {
+          env: { ...env, PLAYWRITER_TAILCAT_REGISTRY: moved },
+          windowsHide: true,
+          timeout: 12000,
+        },
+      ).then(
+        () => true,
+        () => false,
+      )
+      expect(disconnect).toBe(false)
+      expect(await exited).toBe(1)
+      expect(errors).toContain('Controller cleanup failed')
+      for (const secret of [descriptor.addr, privateValues.capability, privateValues.relayToken]) {
+        expect((output + errors).includes(secret)).toBe(false)
+      }
+      for (const pid of [ready.adapterPid, ready.nativePid, ready.relayPid]) {
+        expect(() => process.kill(pid, 0)).toThrow()
+      }
+      await test.stop()
+    } finally {
+      child?.kill()
+      await test.cleanup()
+    }
+  },
+  150000,
 )

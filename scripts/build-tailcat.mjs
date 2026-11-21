@@ -38,6 +38,7 @@ async function inventory(directory, prefix = '') {
     a.name.localeCompare(b.name),
   )) {
     const name = prefix + entry.name
+    if (entry.isSymbolicLink()) throw new Error('Unexpected link in Tailcat assets')
     if (entry.isDirectory()) files.push(...(await inventory(join(directory, entry.name), name + '/')))
     else if (name !== 'manifest.json') {
       const bytes = await readFile(join(out, name))
@@ -48,14 +49,41 @@ async function inventory(directory, prefix = '') {
 }
 
 async function main() {
+  const localSources = new URL('../playwriter/src/tailcat-tunnel/', import.meta.url)
+  const [launcherSource, policySource, wasmSource] = await Promise.all(
+    ['launcher/main.go', 'runtime/policy.go', 'wasm/main_js.go'].map((path) => readFile(new URL(path, localSources))),
+  )
   if (values.verify) {
     const manifest = JSON.parse(await readFile(join(out, 'manifest.json'), 'utf8'))
-    if (manifest.source.commit !== PIN) throw new Error('Unexpected Tailcat source pin')
-    for (const file of manifest.files) {
-      if (!/^[\w./-]+$/.test(file.path) || file.path.split('/').includes('..')) throw new Error('Invalid manifest path')
-      const bytes = await readFile(join(out, file.path))
-      if (bytes.length !== file.bytes || sha256(bytes) !== file.sha256)
-        throw new Error(`Artifact mismatch: ${file.path}`)
+    if (manifest.source.repository !== UPSTREAM || manifest.source.commit !== PIN)
+      throw new Error('Unexpected Tailcat source pin')
+    if (
+      manifest.platform !== process.platform ||
+      manifest.architecture !== process.arch ||
+      !/^go version go1\.27\.2 /.test(manifest.toolchain) ||
+      manifest.launcher?.sha256 !== sha256(launcherSource) ||
+      manifest.mapPolicy?.sha256 !== sha256(policySource) ||
+      manifest.wasmBridge?.sha256 !== sha256(wasmSource)
+    )
+      throw new Error(
+        'Cached assets do not match the current launcher, policy, bridge or platform. Rebuild the assets.',
+      )
+    const actual = await inventory(out)
+    const listed = new Map(manifest.files.map((file) => [file.path, file]))
+    const suffix = process.platform === 'win32' ? '.exe' : ''
+    const required = [
+      'tailcat' + suffix,
+      'tailcat-launcher' + suffix,
+      'main.wasm',
+      'wasm_exec.js',
+      'notices/tailcat-LICENSE',
+      'notices/go-LICENSE',
+    ]
+    if (manifest.files.length !== actual.length || required.some((path) => !listed.has(path)))
+      throw new Error('Incomplete Tailcat asset inventory')
+    for (const file of actual) {
+      const entry = listed.get(file.path)
+      if (entry?.bytes !== file.bytes || entry.sha256 !== file.sha256) throw new Error('Tailcat artifact mismatch')
     }
     console.log('Tailcat artifact hashes verified')
     return
@@ -63,8 +91,10 @@ async function main() {
 
   await mkdir(cache, { recursive: true })
   const source = join(cache, 'source')
-  if (!(await stat(join(source, '.git')).catch(() => null)))
+  if (!(await stat(join(source, '.git')).catch(() => null))) {
     await run('git', ['clone', '--no-checkout', UPSTREAM, source], cache)
+    await run('git', ['checkout', '--detach', PIN], source)
+  }
   const origin = await run('git', ['remote', 'get-url', 'origin'], source)
   if (origin.replace(/\.git$/, '') !== UPSTREAM) throw new Error('Build cache is not the approved upstream')
   if (await run('git', ['status', '--porcelain'], source))
@@ -77,6 +107,13 @@ async function main() {
     ...process.env,
     PATH: (go === 'go' ? '' : dirname(go) + delimiter) + process.env.PATH,
     GOTOOLCHAIN: 'local',
+    GOENV: 'off',
+    GOPROXY: 'https://proxy.golang.org',
+    GOSUMDB: 'sum.golang.org',
+    GOPRIVATE: '',
+    GONOPROXY: 'none',
+    GONOSUMDB: 'none',
+    GOINSECURE: '',
     GOMODCACHE: join(cache, 'modcache'),
     GOCACHE: join(cache, 'gocache'),
     CGO_ENABLED: '0',
@@ -99,7 +136,6 @@ async function main() {
     new URL('../playwriter/src/tailcat-tunnel/map-cases.json', import.meta.url),
     join(launcher, 'map-cases.json'),
   )
-  const launcherSource = await readFile(new URL('../playwriter/src/tailcat-tunnel/launcher/main.go', import.meta.url))
   const upstreamMod = await readFile(join(source, 'go.mod'), 'utf8')
   await writeFile(join(launcher, 'main.go'), launcherSource)
   await cp(
@@ -115,12 +151,10 @@ async function main() {
   )
   await cp(join(source, 'go.sum'), join(launcher, 'go.sum'))
   await mkdir(join(launcher, 'policy'), { recursive: true })
-  const policySource = await readFile(new URL('../playwriter/src/tailcat-tunnel/runtime/policy.go', import.meta.url))
   await writeFile(join(launcher, 'policy/policy.go'), policySource)
   const launcherName = process.platform === 'win32' ? 'tailcat-launcher.exe' : 'tailcat-launcher'
   await run(go, ['test', '-mod=readonly', '-tags', tags, '.'], launcher, env)
   await run(go, ['build', '-mod=readonly', '-tags', tags, '-o', join(out, launcherName), '.'], launcher, env)
-  const wasmSource = await readFile(new URL('../playwriter/src/tailcat-tunnel/wasm/main_js.go', import.meta.url))
   await mkdir(join(launcher, 'wasm'), { recursive: true })
   await writeFile(join(launcher, 'wasm/main_js.go'), wasmSource)
   await run(go, ['build', '-mod=readonly', '-tags', tags, '-o', join(out, 'main.wasm'), './wasm'], launcher, {
@@ -158,6 +192,14 @@ async function main() {
         mapPolicy: { sha256: sha256(policySource) },
         launcher: { source: 'playwriter/src/tailcat-tunnel/launcher/main.go', sha256: sha256(launcherSource) },
         goflags: env.GOFLAGS,
+        moduleTrust: JSON.parse(
+          await run(
+            go,
+            ['env', '-json', 'GOPROXY', 'GOSUMDB', 'GOPRIVATE', 'GONOSUMDB', 'GONOPROXY', 'GOINSECURE'],
+            launcher,
+            env,
+          ),
+        ),
         mapPolicyVersion: 2,
         dependencies,
         files: await inventory(out),

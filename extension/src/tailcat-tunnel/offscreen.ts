@@ -1,9 +1,15 @@
+import { isBackgroundSender } from './sender'
+import { encodeChunk, decodeChunk } from './base64'
 import { MAX_CHUNK } from 'playwriter/src/tailcat-tunnel/protocol'
 
 // Exactly one worker per background-owned port. Port loss is revocation, never restoration.
 let owner: chrome.runtime.Port | null = null
 chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== 'playwriter-tailcat' || port.sender?.id !== chrome.runtime.id) return
+  if (port.name !== 'playwriter-tailcat') return
+  if (!isBackgroundSender(port.sender, chrome.runtime.id, chrome.runtime.getURL('background.js'))) {
+    port.disconnect()
+    return
+  }
   if (owner) {
     port.disconnect()
     return
@@ -28,11 +34,12 @@ chrome.runtime.onConnect.addListener((port) => {
   worker.onmessage = ({ data }) => {
     if (data.result instanceof Uint8Array) {
       // Chrome runtime messaging is JSON-only; raw chunks are at most 64 KiB.
-      data.result = { base64: btoa(Array.from(data.result as Uint8Array, (b) => String.fromCharCode(b)).join('')) }
+      data.result = { base64: encodeChunk(data.result) }
     }
     port.postMessage(data)
   }
   port.onMessage.addListener((data) => {
+    if (data === null || typeof data !== 'object') return dispose()
     if (data.action === 'stop') {
       release()
       port.postMessage({ stopped: true })
@@ -54,7 +61,12 @@ chrome.runtime.onConnect.addListener((port) => {
         dispose()
         return
       }
-      data.bytes = Uint8Array.from(atob(data.base64), (c) => c.charCodeAt(0))
+      try {
+        data.bytes = decodeChunk(data.base64)
+        if (data.bytes.length > MAX_CHUNK) return dispose()
+      } catch {
+        return dispose()
+      }
       delete data.base64
     }
     worker.postMessage(data, data.bytes ? [data.bytes.buffer] : [])

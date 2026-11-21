@@ -20,6 +20,7 @@ type SetupCommand = {
 type TabSession = {
   // Setup Playwright sent on the tab's root session, in replay order. Keys make later commands
   // replace or remove earlier ones, e.g. Network.disable removes Network.enable.
+  attachment: symbol
   setup: Map<string, SetupCommand>
   // Frames reported by Page.frameAttached. Frames removed while detached never get frameDetached.
   frameIds: Set<string>
@@ -48,7 +49,11 @@ const tabSessions = new Map<number, TabSession>()
 let nextInitScriptId = 1
 
 export function startTabSession(tabId: number): void {
-  tabSessions.set(tabId, { setup: new Map(), frameIds: new Set(), reattachTimes: [] })
+  tabSessions.set(tabId, { attachment: Symbol(), setup: new Map(), frameIds: new Set(), reattachTimes: [] })
+}
+
+export function debuggerAttachment(tabId: number): symbol | undefined {
+  return tabSessions.get(tabId)?.attachment
 }
 
 export function endTabSession(tabId: number): void {
@@ -71,6 +76,7 @@ export function canReattach(tabId: number): boolean {
   if (session.reattachTimes.length >= MAX_REATTACHES_PER_WINDOW) {
     return false
   }
+  session.attachment = Symbol()
   session.reattachTimes.push(now)
   return true
 }
@@ -87,7 +93,13 @@ export function trackFrameEvent({ tabId, method, params }: { tabId: number; meth
 }
 
 // Returns frames Playwright still knows that are missing from the reattached frame tree.
-export function takeRemovedFrameIds({ tabId, frameTree }: { tabId: number; frameTree: Protocol.Page.FrameTree }): string[] {
+export function takeRemovedFrameIds({
+  tabId,
+  frameTree,
+}: {
+  tabId: number
+  frameTree: Protocol.Page.FrameTree
+}): string[] {
   const frameIds = tabSessions.get(tabId)?.frameIds
   if (!frameIds) {
     return []
@@ -126,14 +138,17 @@ export function resolveSetupParams({
 // Records a successful init script. Playwright gets a stable id, Chrome's id changes on reattach.
 export function recordInitScript({
   tabId,
+  attachment,
   params,
   result,
 }: {
   tabId: number
+  attachment: symbol
   params?: object
   result: Protocol.Page.AddScriptToEvaluateOnNewDocumentResponse
 }): Protocol.Page.AddScriptToEvaluateOnNewDocumentResponse {
-  const setup = tabSessions.get(tabId)?.setup
+  const session = tabSessions.get(tabId)
+  const setup = session?.attachment === attachment ? session.setup : undefined
   if (!setup) {
     return result
   }
@@ -148,8 +163,19 @@ export function recordInitScript({
 }
 
 // Records a successful root-session setup command (all others are ignored).
-export function recordSetupCommand({ tabId, method, params }: { tabId: number; method: string; params?: object }): void {
-  const setup = tabSessions.get(tabId)?.setup
+export function recordSetupCommand({
+  tabId,
+  attachment,
+  method,
+  params,
+}: {
+  tabId: number
+  attachment: symbol
+  method: string
+  params?: object
+}): void {
+  const session = tabSessions.get(tabId)
+  const setup = session?.attachment === attachment ? session.setup : undefined
   if (!setup) {
     return
   }

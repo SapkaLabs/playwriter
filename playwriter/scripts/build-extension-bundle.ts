@@ -47,6 +47,9 @@ async function main(): Promise<void> {
   const pnpmScript = process.env.npm_execpath
   if (!pnpmScript) throw new Error('Run the package build through pnpm')
 
+  // Vite preserves its output directory. This private staging directory must
+  // contain only this build's assets when it is copied into the CLI package.
+  fs.rmSync(extensionOutDir, { recursive: true, force: true })
   await runCommand({
     command: process.execPath,
     args: [pnpmScript, 'build'],

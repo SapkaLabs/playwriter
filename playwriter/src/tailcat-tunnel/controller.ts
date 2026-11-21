@@ -1,17 +1,18 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { spawn, execFile, type ChildProcess } from 'node:child_process'
 import { createServer } from 'node:http'
-import { mkdir, writeFile, unlink } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
 import { WebSocket, WebSocketServer } from 'ws'
-import { FramedStream, PendingDataBudget, MAX_CHUNK, type FrameMetadata } from './protocol.js'
+import { PUBLIC_DERP_MAP, FramedStream, PendingDataBudget, MAX_CHUNK, type FrameMetadata } from './protocol.js'
 import { descriptorConfiguration, validateSessionHello, type Descriptor } from './descriptor.js'
 import { fetchDERPMap } from './map.js'
-import { ConfigurationError } from './config.js'
+import { ConfigurationError, isRecord } from './config.js'
 
-const exec = promisify(execFile)
+function launcherFor(nativePath: string): string {
+  return join(dirname(nativePath), process.platform === 'win32' ? 'tailcat-launcher.exe' : 'tailcat-launcher')
+}
 export type { Descriptor } from './descriptor.js'
 
 async function validateDescriptor(
@@ -20,14 +21,28 @@ async function validateDescriptor(
   assertedURL?: string,
 ): Promise<{ descriptor: Descriptor; regionId: number }> {
   const descriptor = descriptorConfiguration(value, assertedURL)
-  let parsed: { PresharedKey?: string; ServerPublic?: string; RegionID?: number; Region?: unknown[] }
+  if (descriptor.derpMapURL !== PUBLIC_DERP_MAP && assertedURL === undefined)
+    throw new ConfigurationError(
+      'SERVER_APPROVAL_REQUIRED',
+      'Approve the custom map operator with --derp-map-url or --profile before connecting',
+    )
+  let regionId: number
   try {
-    const result = await exec(nativePath, ['parse', descriptor.addr], {
-      windowsHide: true,
-      timeout: 5000,
-      maxBuffer: 32768,
+    const output = await new Promise<string>((resolve, reject) => {
+      const child = execFile(
+        launcherFor(nativePath),
+        ['--address-region'],
+        {
+          windowsHide: true,
+          timeout: 5000,
+          maxBuffer: 256,
+        },
+        (error, stdout) => (error ? reject(error) : resolve(stdout)),
+      )
+      child.stdin?.on('error', reject)
+      child.stdin?.end(descriptor.addr)
     })
-    parsed = JSON.parse(result.stdout)
+    regionId = Number(output.trim())
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
       throw new ConfigurationError(
@@ -35,24 +50,19 @@ async function validateDescriptor(
         'Tailcat native runtime is missing. Use the Tailcat developer bundle.',
       )
     }
-    throw new ConfigurationError('DESCRIPTOR_INVALID', 'Malformed Tailcat address')
+    throw new ConfigurationError('DESCRIPTOR_INVALID', 'Address requires a nonzero PSK and a valid server key')
   }
   // Short addresses select a region from the validated map, never embedded destinations.
   if (
-    !/^psk:[0-9a-f]{64}$/.test(parsed.PresharedKey ?? '') ||
-    /^psk:0+$/.test(parsed.PresharedKey ?? '') ||
-    !parsed.ServerPublic ||
-    !(descriptor.v === 1
-      ? [301, 302, 303, 304].includes(parsed.RegionID ?? 0)
-      : descriptor.regionId === parsed.RegionID) ||
-    parsed.Region?.length
+    !Number.isSafeInteger(regionId) ||
+    !(descriptor.v === 1 ? [301, 302, 303, 304].includes(regionId) : descriptor.regionId === regionId)
   ) {
     throw new ConfigurationError(
       'DESCRIPTOR_INVALID',
       'Address requires a nonzero PSK, server key and matching configured region',
     )
   }
-  return { descriptor, regionId: parsed.RegionID! }
+  return { descriptor, regionId }
 }
 
 function ownedChild(module: string, args: string[], env: NodeJS.ProcessEnv): ChildProcess {
@@ -128,6 +138,7 @@ export async function connectTailcat(options: {
     'TAILCAT_DERPMAP_URL',
   ])
     delete env[key as keyof typeof env]
+  const relayToken = randomBytes(32).toString('hex')
   const localId = randomBytes(16).toString('hex')
   const connectionId = randomBytes(16).toString('hex')
   const path = `/tunnel/${localId}/extension`
@@ -159,27 +170,41 @@ export async function connectTailcat(options: {
     rejectEstablished = reject
   })
   void establishment.catch(() => {})
-  const launcherPath = join(
-    dirname(options.nativePath),
-    process.platform === 'win32' ? 'tailcat-launcher.exe' : 'tailcat-launcher',
-  )
-  const nativeConfig = join(options.stateDirectory, `transport-${connectionId}.json`)
-  await writeFile(nativeConfig, JSON.stringify({ ...configuration, addr: descriptor.addr }), {
-    mode: 0o600,
-    flag: 'wx',
-  })
-  const native = ownedChild('./native', [launcherPath, nativeConfig], env)
+  // A length-prefixed configuration shares the private stdin pipe with subsequent
+  // records. ReadFull in the launcher consumes exactly the configuration bytes.
+  const config = Buffer.from(JSON.stringify({ ...configuration, map: undefined, addr: descriptor.addr }))
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(config.length)
+  const native = ownedChild('./native', [launcherFor(options.nativePath)], env)
+  native.stdin!.on('error', () => fail('Native configuration pipe closed'))
+  native.stdin!.write(length)
+  native.stdin!.write(config)
   let remoteGeneration: number | null = descriptor.v === 1 ? 0 : null
-  native.on('message', (message: any) => {
-    if (message.nativePid) nativePid = message.nativePid
-    if (!terminal && message.stage === 'stream-established') {
-      clearTimeout(startup)
-      established()
+  native.on('message', (message: unknown) => {
+    if (terminal) return
+    if (isRecord(message) && Object.keys(message).length === 1) {
+      if (typeof message.nativePid === 'number' && Number.isSafeInteger(message.nativePid) && message.nativePid > 0) {
+        nativePid = message.nativePid
+        return
+      }
+      if (message.stage === 'stream-established') {
+        clearTimeout(startup)
+        established()
+        return
+      }
+      if (
+        process.env.PLAYWRITER_TAILCAT_TESTS === '1' &&
+        typeof message.pipeReadBytes === 'number' &&
+        Number.isSafeInteger(message.pipeReadBytes)
+      ) {
+        trace.push({ stage: 'native-child-read', at: Date.now(), bytes: message.pipeReadBytes })
+        if (trace.length > 512) trace.shift()
+        return
+      }
+      if (message.exited === true || message.error === 'Native process failed to start')
+        return fail('Native transport stopped')
     }
-    if (process.env.PLAYWRITER_TAILCAT_TESTS === '1' && Number.isSafeInteger(message.pipeReadBytes)) {
-      trace.push({ stage: 'native-child-read', at: Date.now(), bytes: message.pipeReadBytes })
-      if (trace.length > 512) trace.shift()
-    }
+    fail('Invalid native supervisor message')
   })
   const startup = setTimeout(
     () => fail('Native startup timed out (60 s)'),
@@ -195,7 +220,7 @@ export async function connectTailcat(options: {
         if (requests.has(frame.id)) throw new Error('Duplicate outstanding extension request')
         requests.set(
           frame.id,
-          setTimeout(() => fail('Fixture command timed out (30 s); outcome unknown'), 30_000),
+          setTimeout(() => fail('Tailcat command timed out (30 s); outcome unknown'), 30_000),
         )
       }
     },
@@ -207,12 +232,14 @@ export async function connectTailcat(options: {
         }
         native.stdin.write(bytes, (error) => (error ? reject(error) : ok()))
       }),
-    onMessage: async (json) => {
+    onMessage: async (bytes, message) => {
       if (terminal) return
-      const message = JSON.parse(json)
       if (descriptor.v === 2 && message.method === 'hello') {
         if (remoteGeneration !== null) throw new ConfigurationError('SESSION_MISMATCH', 'Repeated session hello')
-        remoteGeneration = validateSessionHello(descriptor, message.params?.tailcatSession)
+        remoteGeneration = validateSessionHello(
+          descriptor,
+          isRecord(message.params) ? message.params.tailcatSession : undefined,
+        )
       }
       if (remoteGeneration === null)
         throw new ConfigurationError('SESSION_MISMATCH', 'Missing authenticated session hello')
@@ -223,7 +250,7 @@ export async function connectTailcat(options: {
       // Retain only this decoded record until the real relay attaches. Pull-based
       // native reads backpressure subsequent events rather than duplicating queues.
       await attached
-      if (!terminal) await sendWS(json)
+      if (!terminal) await sendWS(bytes)
     },
     onError: (error) => fail(error.message),
   })
@@ -234,19 +261,28 @@ export async function connectTailcat(options: {
     failures.push(message)
     reportedFailure = true
     options.onFailure?.(message + '; outcome unknown for dispatched actions; reconnect manually, do not retry blindly')
-    void close()
+    void close().catch(() => options.onFailure?.('An owned process did not exit'))
   }
   async function close() {
     if (terminal) return disposal
     terminal = true
-    disposal = new Promise<void>((resolve) => {
-      if (native.exitCode !== null) {
-        resolve()
-        return
-      }
-      native.once('exit', () => resolve())
-      setTimeout(resolve, 2200).unref()
-    })
+    const children = relay ? [native, relay] : [native]
+    disposal = Promise.all(
+      children.map(
+        (child) =>
+          new Promise<void>((resolve, reject) => {
+            if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return resolve()
+            const timer = setTimeout(
+              () => reject(new ConfigurationError('CLEANUP_FAILED', 'An owned process did not exit')),
+              4000,
+            )
+            child.once('exit', () => {
+              clearTimeout(timer)
+              resolve()
+            })
+          }),
+      ),
+    ).then(() => {})
     if (requests.size && !reportedFailure) {
       const message = 'Controller disconnected with dispatched commands; outcome unknown. Re-observe before retrying.'
       failures.push(message)
@@ -268,19 +304,14 @@ export async function connectTailcat(options: {
     // IPC disconnect triggers each child's owned-resource cleanup, including native on Windows.
     if (native.connected) native.disconnect()
     if (relay?.connected) relay.disconnect()
-    setTimeout(() => {
-      native.kill()
-      relay?.kill()
-    }, 2000).unref()
     wss.close()
     server.close()
-    await unlink(nativeConfig).catch(() => {})
     await disposal
   }
   options.signal?.addEventListener(
     'abort',
     () => {
-      void close()
+      void close().catch(() => options.onFailure?.('An owned process did not exit'))
     },
     { once: true },
   )
@@ -288,14 +319,14 @@ export async function connectTailcat(options: {
     await close()
     throw new Error('Controller startup cancelled')
   }
-  async function sendWS(json: string) {
-    if (!socket || socket.readyState !== WebSocket.OPEN) throw new Error('Adapter WS queue exceeded or closed')
-    const release = budget.reserve(Buffer.byteLength(json))
-    try {
-      await new Promise<void>((ok, reject) => socket!.send(json, (error) => (error ? reject(error) : ok())))
-    } finally {
-      release()
-    }
+  async function sendWS(bytes: Uint8Array) {
+    const peer = socket
+    if (!peer || peer.readyState !== WebSocket.OPEN) throw new Error('Adapter WS queue exceeded or closed')
+    // This side is the unmasked WS server. ws sends the original byte view as
+    // a text frame. The stream owns it until the send callback acknowledges it.
+    await new Promise<void>((ok, reject) =>
+      peer.send(bytes, { binary: false, compress: false }, (error) => (error ? reject(error) : ok())),
+    )
   }
   native.once('error', () => fail('Native pipe supervisor failed'))
   native.once('exit', () => fail('Native pipe supervisor exited'))
@@ -327,6 +358,7 @@ export async function connectTailcat(options: {
     await stream.start()
     native.stdout!.resume()
     await stream.ready
+    if (terminal) throw new Error('Controller startup cancelled')
     clearTimeout(startup)
     let claimed = false
     server.on('upgrade', (request, peer, head) => {
@@ -370,26 +402,28 @@ export async function connectTailcat(options: {
     const adapterPort = typeof address === 'object' && address ? address.port : 0
     const wsURL = `ws://127.0.0.1:${adapterPort}${path}`
     const relayPort = await freePort()
+    if (terminal) throw new Error('Controller startup cancelled')
     host = `http://127.0.0.1:${relayPort}`
-    relay = ownedChild('./relay', [String(relayPort), options.stateDirectory], env)
-    relay.on('message', (message: any) => {
-      if (message.executeFailed) fail('Fixture operation failed; outcome unknown')
+    relay = ownedChild('./relay', [String(relayPort), options.stateDirectory], { ...env, PLAYWRITER_TOKEN: relayToken })
+    relay.on('message', (message: unknown) => {
+      if (isRecord(message) && message.executeFailed === true) fail('Tailcat operation failed; outcome unknown')
     })
     relay.once('exit', () => fail('Owned relay exited'))
     await new Promise<void>((ok, reject) => {
       const timer = setTimeout(() => reject(new Error('Owned relay startup timed out')), 15_000)
-      relay!.once('message', (message: any) => {
+      relay!.once('message', (message: unknown) => {
         clearTimeout(timer)
-        message.ready ? ok() : reject(new Error('Relay failed'))
+        isRecord(message) && message.ready === true ? ok() : reject(new Error('Relay failed'))
       })
       relay!.once('exit', () => {
         clearTimeout(timer)
         reject(new Error('Owned relay exited during startup'))
       })
     })
+    if (terminal) throw new Error('Controller startup cancelled')
     const response = await fetch(host + '/cli/session/new', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + relayToken },
       body: JSON.stringify({ remoteControlUrl: wsURL, tabGroup: 'derp', cwd: options.stateDirectory }),
       signal: AbortSignal.timeout(15_000),
     })
@@ -400,6 +434,7 @@ export async function connectTailcat(options: {
     sessionId = session.id
     return {
       connectionId,
+      relayToken,
       host,
       sessionId,
       extensionId: expected,

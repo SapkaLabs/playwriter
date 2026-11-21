@@ -1,8 +1,9 @@
-import { FramedStream, PendingDataBudget, utf8Length, MAX_CHUNK } from 'playwriter/src/tailcat-tunnel/protocol'
+import { encodeChunk, decodeChunk } from './base64'
+import { FramedStream, PendingDataBudget, MAX_CHUNK, bridgePayloadBytes } from 'playwriter/src/tailcat-tunnel/protocol'
 import type { RemoteTunnelOptions, TunnelConnectionHandlers } from '../remote-tunnel'
 import { waitTailcatBarrier, tailcatMapFetch } from './test-controls'
 import { fetchDERPMap } from 'playwriter/src/tailcat-tunnel/map'
-import { configurationError } from 'playwriter/src/tailcat-tunnel/config'
+import { isRecord, configurationError } from 'playwriter/src/tailcat-tunnel/config'
 import type { DescriptorV2 } from 'playwriter/src/tailcat-tunnel/descriptor'
 
 export class TailcatTunnel {
@@ -25,16 +26,16 @@ export class TailcatTunnel {
   private port: chrome.runtime.Port | null = null
   private closed = false
   private serial = 0
-  private pending = new Map<number, { resolve(value: any): void; reject(error: Error): void }>()
+  private pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>()
   private stream: FramedStream | null = null
   private startup: ReturnType<typeof setTimeout> | undefined
   private handlers: TunnelConnectionHandlers | null = null
   private generation = 0
   private abort = new AbortController()
   private descriptor: DescriptorV2 | null = null
-  private relayAvailable = false
-  get isReady(): boolean {
-    return this.relayAvailable && this.descriptor !== null
+  private relayAvailable?: boolean
+  get relayDisconnected(): boolean {
+    return this.relayAvailable === false
   }
   private resolveDisposed!: () => void
   private rejectDisposed!: (error: Error) => void
@@ -49,6 +50,7 @@ export class TailcatTunnel {
       keepAlive: boolean
       deadline?: number
       ensureOffscreen(): Promise<void>
+      onDescriptor(): void
       onFatal(reason: string): void
     },
   ) {
@@ -81,8 +83,9 @@ export class TailcatTunnel {
       this.resolveDisposed()
       if (!this.closed) this.options.onFatal('TRANSPORT_UNAVAILABLE: Transport owner lost; sharing stopped')
     })
-    port.onMessage.addListener((data) => {
-      if (data.stopped) {
+    port.onMessage.addListener((data: unknown) => {
+      if (!isRecord(data)) return this.options.onFatal('Invalid transport message')
+      if (data.stopped === true) {
         this.resolveDisposed()
         return
       }
@@ -97,7 +100,7 @@ export class TailcatTunnel {
           this.options.onStatusChange('error', 'Selected relay unavailable; retrying this region only')
         return
       }
-      if (data.trace) {
+      if (import.meta.env.TESTING && isRecord(data.trace)) {
         this.record(data.trace)
         return
       }
@@ -105,22 +108,30 @@ export class TailcatTunnel {
         this.options.onFatal('TRANSPORT_UNAVAILABLE: Transport runtime lost; sharing stopped')
         return
       }
-      if (data.connected) {
+      if (
+        typeof data.connected === 'number' &&
+        Number.isSafeInteger(data.connected) &&
+        data.connected > this.generation
+      ) {
         void this.accept(data.connected)
         return
       }
+      if (typeof data.id !== 'number' || !Number.isSafeInteger(data.id))
+        return this.options.onFatal('Invalid transport response')
       const request = this.pending.get(data.id)
       if (!request) return
       this.pending.delete(data.id)
-      if (data.error) request.reject(new Error(data.error))
+      if (data.error) request.reject(new Error('Transport request failed'))
       else request.resolve(data.result)
     })
-    const { addr } = await this.request('start', {
-      assetRoot: chrome.runtime.getURL('tailcat/'),
+    const result = await this.request('start', {
       configuration,
       keepAlive: this.options.keepAlive,
     })
     if (this.closed) return
+    if (!isRecord(result) || typeof result.addr !== 'string' || !/^tc[A-Za-z0-9_-]{20,8192}$/.test(result.addr))
+      throw new Error('Invalid listener response')
+    const addr = result.addr
     this.descriptor = {
       v: 2,
       transport: 'playwriter-tailcat',
@@ -132,6 +143,7 @@ export class TailcatTunnel {
       regionId: configuration.regionId,
     }
     this.url = JSON.stringify(this.descriptor)
+    this.options.onDescriptor()
     if (import.meta.env.TESTING) await waitTailcatBarrier('startup-after-descriptor')
     if (this.closed) return
     if (this.relayAvailable) {
@@ -140,7 +152,7 @@ export class TailcatTunnel {
     }
   }
 
-  private request(action: string, data: Record<string, unknown> = {}): Promise<any> {
+  private request(action: string, data: Record<string, unknown> = {}): Promise<unknown> {
     if (this.closed || !this.port) return Promise.reject(new Error('Sharing revoked'))
     return new Promise((resolve, reject) => {
       const id = ++this.serial
@@ -163,15 +175,15 @@ export class TailcatTunnel {
           this.record({ stage: 'browser-pipe-write', generation, bytes: bytes.length, at: Date.now() })
         await this.request('write', {
           generation,
-          base64: btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join('')),
+          base64: encodeChunk(bytes),
         })
         if (import.meta.env.TESTING && bytes.length === MAX_CHUNK) await waitTailcatBarrier('transfer')
       },
-      onMessage: async (json) => {
+      onMessage: async (_bytes, envelope, takePayload) => {
         if (this.closed || this.stream !== stream) return
-        const release = budget.reserve(utf8Length(json))
+        const release = takePayload()
         try {
-          const dispatched = this.handlers?.onMessage(json)
+          const dispatched = this.handlers?.onMessage(envelope)
           void Promise.resolve(dispatched)
             .finally(release)
             .catch(() => this.closeGeneration(generation))
@@ -188,15 +200,29 @@ export class TailcatTunnel {
     void (async () => {
       try {
         while (!this.closed && this.stream === stream) {
-          const result = await this.request('read', { generation })
-          if (result === null) {
-            stream.end()
-            break
+          // One read is outstanding. Cover the worker chunk, offscreen encoding,
+          // JSON-port copies and background decoding before asking for any bytes.
+          const releaseRead = budget.reserve(bridgePayloadBytes(MAX_CHUNK))
+          let bytes: Uint8Array
+          try {
+            const result = await this.request('read', { generation })
+            if (result === null) {
+              stream.end()
+              break
+            }
+            if (
+              !isRecord(result) ||
+              typeof result.base64 !== 'string' ||
+              result.base64.length > Math.ceil(MAX_CHUNK / 3) * 4
+            )
+              throw new Error('Invalid bridge read')
+            bytes = decodeChunk(result.base64)
+            if (bytes.length > MAX_CHUNK) throw new Error('Bridge chunk limit exceeded')
+          } finally {
+            releaseRead()
           }
-          const bytes = Uint8Array.from(atob(result.base64), (c) => c.charCodeAt(0))
           if (import.meta.env.TESTING)
             this.record({ stage: 'browser-pipe-read', generation, bytes: bytes.length, at: Date.now() })
-          if (bytes.length > MAX_CHUNK) throw new Error('Bridge chunk limit exceeded')
           await stream.receive(bytes)
         }
       } catch {
@@ -214,21 +240,25 @@ export class TailcatTunnel {
     if (this.closed || this.stream !== stream) return
     this.handlers = this.options.onConnectionOpen({
       id: String(generation),
-      send: (json) => {
-        const message = JSON.parse(json)
-        if (message.method === 'hello' && this.descriptor) {
+      send: (message) => {
+        if (message.method === 'hello' && this.descriptor && isRecord(message.params)) {
           const { shareId, derpMapURL, derpMapSha256, regionId } = this.descriptor
-          message.params.tailcatSession = {
-            descriptorVersion: 2,
-            shareId,
-            derpMapURL,
-            derpMapSha256,
-            regionId,
-            connectionGeneration: generation,
+          message = {
+            ...message,
+            params: {
+              ...message.params,
+              tailcatSession: {
+                descriptorVersion: 2,
+                shareId,
+                derpMapURL,
+                derpMapSha256,
+                regionId,
+                connectionGeneration: generation,
+              },
+            },
           }
-          json = JSON.stringify(message)
         }
-        void stream.send(json).catch(() => this.closeGeneration(generation))
+        void stream.sendEnvelope(message).catch(() => this.closeGeneration(generation))
       },
       canSendScreencastFrame: () => true,
       close: () => this.closeGeneration(generation),

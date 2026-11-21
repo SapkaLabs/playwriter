@@ -1,13 +1,14 @@
 import { createServer } from 'node:http'
 import { randomBytes } from 'node:crypto'
-import { readFile, writeFile, mkdir, unlink, stat } from 'node:fs/promises'
+import { readFile, open, mkdir, unlink, stat, chmod, lstat } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { promisify, parseArgs } from 'node:util'
 import { homedir, userInfo } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { executeInSession } from '../relay-sessions.js'
 import { connectTailcat } from './controller.js'
-import { ConfigurationError, findProfile, type ProfileMutation } from './config.js'
+import { ConfigurationError, findProfile, isRecord, type ProfileMutation } from './config.js'
 import { withProfileFile, profileFilePath } from './profile-file.js'
 import { fetchDERPMap } from './map.js'
 import { descriptorConfiguration } from './descriptor.js'
@@ -17,16 +18,43 @@ const registry =
   join(process.env.LOCALAPPDATA || homedir(), 'playwriter-tailcat', 'connections')
 let cliStage = 'arguments'
 const usage =
-  'playwriter-tailcat connect --descriptor <private-json-file> [--profile <name-or-id> | --derp-map-url <https-map-url>] [--config <file>] [--listen 127.0.0.1:0]\nplaywriter-tailcat disconnect --connection <id>\nplaywriter-tailcat profile list|add|edit|remove|select|validate [name-or-id] [--name <name>] [--derp-map-url <https-map-url>] [--none] [--config <file>]'
+  'playwriter-tailcat execute --connection <id> -e <code>\nplaywriter-tailcat connect --descriptor <private-json-file> [--profile <name-or-id> | --derp-map-url <https-map-url>] [--config <file>] [--listen 127.0.0.1:0]\nplaywriter-tailcat disconnect --connection <id>\nplaywriter-tailcat profile list|add|edit|remove|select|validate [name-or-id] [--name <name>] [--derp-map-url <https-map-url>] [--none] [--config <file>]'
 async function privateDirectory(directory: string): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 })
   if (process.platform === 'win32') {
-    const { stdout } = await promisify(execFile)('whoami', [], { windowsHide: true })
-    await promisify(execFile)('icacls', [directory, '/inheritance:r', '/grant:r', stdout.trim() + ':(OI)(CI)F'], {
+    // Do not leave explicit grants on a reused registry. Rebuild the DACL
+    // from the owner's SID and verify it before any credential is written.
+    const protect = `
+      $ErrorActionPreference = 'Stop'
+      $path = $env:PLAYWRITER_PRIVATE_DIRECTORY
+      $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+      $info = [IO.DirectoryInfo]::new($path)
+      if (!$info.Exists -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Directory type' }
+      $acl = [IO.Directory]::GetAccessControl($path)
+      if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]) -ne $sid) { throw 'Directory owner' }
+      $explicit = $acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])
+      foreach ($rule in $explicit) { if ($rule.IdentityReference -ne $sid) { throw 'Choose a dedicated private directory' } }
+      $acl.SetAccessRuleProtection($true, $false)
+      foreach ($rule in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {
+        $acl.RemoveAccessRuleSpecific($rule)
+      }
+      $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+      $acl.AddAccessRule($rule)
+      [IO.Directory]::SetAccessControl($path, $acl)
+      $result = [IO.Directory]::GetAccessControl($path)
+      $rules = @($result.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+      if (!$result.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid) { throw 'Directory permissions' }
+    `
+    await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', protect], {
       windowsHide: true,
+      env: { ...process.env, PLAYWRITER_PRIVATE_DIRECTORY: directory },
     })
-  } else if ((await stat(directory)).uid !== userInfo().uid)
-    throw new Error('Connection registry is not owned by this user')
+  } else {
+    const metadata = await lstat(directory)
+    if (!metadata.isDirectory() || metadata.uid !== userInfo().uid)
+      throw new Error('Connection registry is not a directory owned by this user')
+    if (metadata.mode & 0o077) await chmod(directory, 0o700)
+  }
 }
 
 async function main(): Promise<void> {
@@ -39,6 +67,7 @@ async function main(): Promise<void> {
     args,
     allowPositionals: true,
     options: {
+      code: { type: 'string', short: 'e' },
       descriptor: { type: 'string' },
       listen: { type: 'string', default: '127.0.0.1:0' },
       connection: { type: 'string' },
@@ -93,11 +122,43 @@ async function main(): Promise<void> {
     return
   }
   if (positionals.length) throw new ConfigurationError('CONFIG_INVALID', 'Unexpected positional arguments')
-  if (command === 'disconnect') {
+  if (command === 'disconnect' || command === 'execute') {
     if (!/^[0-9a-f]{32}$/.test(values.connection || '')) throw new Error('Supply a local connection id')
     const file = join(registry, values.connection! + '.json')
     cliStage = 'disconnect control'
-    const control = JSON.parse(await readFile(file, 'utf8')) as { port: number; capability: string }
+    const control: unknown = JSON.parse(await readFile(file, 'utf8'))
+    if (
+      !isRecord(control) ||
+      typeof control.port !== 'number' ||
+      !Number.isInteger(control.port) ||
+      control.port < 1 ||
+      control.port > 65535 ||
+      typeof control.capability !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(control.capability)
+    )
+      throw new ConfigurationError('CONFIG_INVALID', 'Invalid controller registry entry')
+    if (command === 'execute') {
+      if (!values.code) throw new ConfigurationError('CONFIG_INVALID', 'Supply an operation with -e')
+      if (
+        typeof control.host !== 'string' ||
+        typeof control.sessionId !== 'string' ||
+        typeof control.relayToken !== 'string' ||
+        !/^http:\/\/127\.0\.0\.1:\d+$/.test(control.host) ||
+        !/^[0-9a-f]{64}$/.test(control.relayToken)
+      )
+        throw new ConfigurationError('CONFIG_INVALID', 'Reconnect using the current controller')
+      const result = await executeInSession({
+        relay: { host: control.host, token: control.relayToken },
+        sessionId: control.sessionId,
+        code: values.code,
+        timeout: 30000,
+        cwd: process.cwd(),
+        signal: AbortSignal.timeout(35000),
+      })
+      console.log(result.text)
+      if (result.isError) process.exitCode = 1
+      return
+    }
     const response = await fetch(`http://127.0.0.1:${control.port}/disconnect`, {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + control.capability },
@@ -158,8 +219,10 @@ async function main(): Promise<void> {
   cliStage = 'controller control setup'
   const capability = randomBytes(32).toString('hex')
   let port = 0
+  let disconnected: import('node:http').ServerResponse | undefined
   const server = createServer((request, response) => {
     if (
+      disconnected ||
       request.method !== 'POST' ||
       request.url !== '/disconnect' ||
       request.headers.origin ||
@@ -169,7 +232,7 @@ async function main(): Promise<void> {
       response.writeHead(403).end()
       return
     }
-    response.end('disconnected')
+    disconnected = response
     finish()
   })
   let file: string | undefined
@@ -180,8 +243,22 @@ async function main(): Promise<void> {
     })
     const address = server.address()
     port = typeof address === 'object' && address ? address.port : 0
-    file = join(registry, connection.connectionId + '.json')
-    await writeFile(file, JSON.stringify({ port, capability }), { mode: 0o600, flag: 'wx' })
+    const filename = join(registry, connection.connectionId + '.json')
+    const handle = await open(filename, 'wx', 0o600)
+    file = filename
+    try {
+      await handle.writeFile(
+        JSON.stringify({
+          port,
+          capability,
+          host: connection.host,
+          sessionId: connection.sessionId,
+          relayToken: connection.relayToken,
+        }),
+      )
+    } finally {
+      await handle.close()
+    }
     console.log(
       JSON.stringify({
         connection: connection.connectionId,
@@ -192,7 +269,7 @@ async function main(): Promise<void> {
         relayPid: connection.relayPid,
         nativePid: connection.nativePid,
         adapterPort: connection.adapterPort,
-        command: `playwriter --host ${connection.host} -s ${connection.sessionId} --timeout 30000 -e <code>`,
+        command: `playwriter-tailcat execute --connection ${connection.connectionId} -e <code>`,
       }),
     )
     cliStage = 'active connection'
@@ -204,9 +281,22 @@ async function main(): Promise<void> {
       if (abort.signal.aborted || connection.isTerminal()) finish()
     })
   } finally {
-    await connection.close()
-    server.close()
-    if (file) await unlink(file).catch(() => {})
+    try {
+      try {
+        await connection.close()
+      } finally {
+        if (file) await unlink(file)
+      }
+      disconnected?.end('disconnected')
+    } catch {
+      disconnected?.writeHead(500).end()
+      throw new ConfigurationError(
+        'CLEANUP_FAILED',
+        'Controller cleanup failed. Check the registry entry and owned processes.',
+      )
+    } finally {
+      server.close()
+    }
   }
 }
 

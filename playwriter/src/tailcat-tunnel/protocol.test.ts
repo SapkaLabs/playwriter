@@ -101,7 +101,7 @@ describe('public Tailcat framed byte stream', () => {
   })
   it('shares one endpoint budget across framed queues and its bridge', async () => {
     const budget = new PendingDataBudget()
-    const releaseBridge = budget.reserve(24 * 1024 * 1024)
+    const releaseBridge = budget.reserve(28 * 1024 * 1024)
     const stream = new FramedStream({ budget, write: async () => {}, onMessage: async () => {}, onError: () => {} })
     await stream.start()
     await stream.receive(new Uint8Array([80, 87, 84, 67, 49, 10]))
@@ -145,7 +145,7 @@ describe('public Tailcat framed byte stream', () => {
         sent.push([...bytes])
       },
       onMessage: async (json) => {
-        received.push(json)
+        received.push(new TextDecoder().decode(json))
       },
       onError: () => {},
     })
@@ -199,12 +199,130 @@ describe('public Tailcat framed byte stream', () => {
     await expect(stream.send('{"method":"invented-command"}')).rejects.toThrow('method')
     stream.close()
   })
+  it('preserves JSON data and escapes at serializer page and UTF-16 boundaries', async () => {
+    const writes: Uint8Array[] = []
+    const stream = new FramedStream({
+      write: async (bytes) => {
+        writes.push(bytes.slice())
+      },
+      onMessage: async () => {},
+      onError: () => {},
+    })
+    await stream.start()
+    await stream.receive(new Uint8Array([80, 87, 84, 67, 49, 10]))
+    const value = {
+      id: 4,
+      result: { data: ['\n\"\\', null, true, 'x'.repeat(4095) + '😀' + '\ud800', -1, undefined], absent: undefined },
+    }
+    await stream.sendEnvelope(value)
+    expect(Buffer.concat(writes.slice(2)).toString('utf8')).toBe(JSON.stringify(value))
+    stream.close()
+  })
+
+  it('preserves BOM code points in string keys, at buffer boundaries, and in escaped form', async () => {
+    const expected = { id: 1, result: { ['\ufeffname']: 'a'.repeat(65536) + '\ufeff' + '\ud800' + '\ufeff' } }
+    let received: unknown
+    const receiver = new FramedStream({
+      write: async () => {},
+      onMessage: async (_packet, message) => {
+        received = message
+      },
+      onError: () => {},
+    })
+    const sender = new FramedStream({
+      write: async (bytes) => {
+        await receiver.receive(bytes)
+      },
+      onMessage: async () => {},
+      onError: () => {},
+    })
+    await sender.start()
+    await sender.receive(new Uint8Array([80, 87, 84, 67, 49, 10]))
+    await sender.send(JSON.stringify(expected).replace('\ufeffname', '\\ufeffname'))
+    expect(received).toEqual(expected)
+    sender.close()
+    receiver.close()
+  })
+
+  it('accepts a wide 16 MiB record with the next header in the same read', async () => {
+    const budget = new PendingDataBudget()
+    const errors: Error[] = []
+    const ids: unknown[] = []
+    const stream = new FramedStream({
+      budget,
+      write: async () => {},
+      onError: (e) => errors.push(e),
+      onMessage: async (_json, message) => {
+        ids.push(message.id)
+      },
+    })
+    const max = 16 * 1024 * 1024
+    const prefix = '{"id":1,"result":"'
+    const wide = prefix + 'x'.repeat(max - prefix.length - 4) + '\u0100"}'
+    const bytes = new TextEncoder().encode(wide)
+    expect(bytes.length).toBe(max)
+    await stream.start()
+    await stream.receive(new Uint8Array([80, 87, 84, 67, 49, 10]))
+    await expect(stream.send(wide)).resolves.toBeUndefined()
+    await expect(stream.sendEnvelope(JSON.parse(wide))).resolves.toBeUndefined()
+    await expect(stream.sendRecord(bytes)).resolves.toBeUndefined()
+    await stream.receive(new Uint8Array([1, 0, 0, 0]))
+    await stream.receive(bytes.subarray(0, 1))
+    for (let at = 1; at < max - 65535; at += 65536) await stream.receive(bytes.subarray(at, at + 65536))
+    const tail = new Uint8Array(65536)
+    tail.set(bytes.subarray(max - 65535))
+    await stream.receive(tail)
+    await stream.receive(new Uint8Array([0, 0, 8, ...new TextEncoder().encode('{"id":2}')]))
+    expect(errors).toEqual([])
+    expect(ids).toEqual([1, 2])
+    expect(budget.highWaterBytes).toBeLessThanOrEqual(32 * 1024 * 1024)
+    stream.close()
+  })
+
+  it('receives a maximum-sized split response and releases its reservation', async () => {
+    const budget = new PendingDataBudget()
+    let resultSize = 0
+    const errors: Error[] = []
+    const stream = new FramedStream({
+      budget,
+      write: async () => {},
+      onError: (error) => errors.push(error),
+      onMessage: async (text) => {
+        resultSize = text.length
+      },
+    })
+    const bytes = new TextEncoder().encode('{"id":1,"result":"' + 'x'.repeat(16_777_196) + '"}')
+    await stream.start()
+    await stream.receive(new Uint8Array([80, 87, 84, 67, 49, 10, 1, 0, 0, 0]))
+    for (let i = 0; i < bytes.length; i += 65536) await stream.receive(bytes.subarray(i, i + 65536))
+    expect(errors).toEqual([])
+    expect(resultSize).toBe(16_777_216)
+    expect(budget.highWaterBytes).toBeLessThanOrEqual(32 * 1024 * 1024)
+    const release = budget.reserve(32 * 1024 * 1024)
+    release()
+    stream.close()
+  })
   it('accepts the inclusive 16 MiB record limit without retaining an extra encoded copy', async () => {
-    const stream = new FramedStream({ write: async () => {}, onMessage: async () => {}, onError: () => {} })
+    const budget = new PendingDataBudget()
+    let chunks = 0
+    let bytes = 0
+    const stream = new FramedStream({
+      budget,
+      write: async (chunk) => {
+        chunks++
+        bytes += chunk.length
+      },
+      onMessage: async () => {},
+      onError: () => {},
+    })
     await stream.start()
     await stream.receive(new Uint8Array([80, 87, 84, 67, 49, 10]))
     const json = '{"id":1,"result":"' + 'x'.repeat(16_777_196) + '"}'
     await expect(stream.send(json)).resolves.toBeUndefined()
+    expect(bytes).toBe(16_777_216 + 10)
+    expect(chunks).toBe(258)
+    expect(budget.highWaterBytes).toBeLessThanOrEqual(32 * 1024 * 1024)
+    await expect(stream.send(json + ' ')).rejects.toThrow('Record length')
     stream.close()
   })
 })

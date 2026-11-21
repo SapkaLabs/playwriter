@@ -1,13 +1,20 @@
-import { readFile, readdir, mkdtemp, cp, rm, stat } from 'node:fs/promises'
+import { readFile, readdir, mkdtemp, cp, rm } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify, parseArgs } from 'node:util'
 import { resolve, join, relative, isAbsolute } from 'node:path'
 import { tmpdir } from 'node:os'
 
-const { values } = parseArgs({ options: { bundle: { type: 'string', default: 'dist/public-derp' } } })
+const { values } = parseArgs({
+  options: { bundle: { type: 'string', default: 'dist/public-derp' }, sha256: { type: 'string' } },
+})
 const bundle = resolve(values.bundle)
-const manifest = JSON.parse(await readFile(join(bundle, 'delivery.json'), 'utf8'))
+if (!/^[0-9a-f]{64}$/.test(values.sha256 ?? ''))
+  throw new Error('Supply the trusted delivery manifest SHA-256 with --sha256')
+const inventory = await readFile(join(bundle, 'delivery.json'))
+if (createHash('sha256').update(inventory).digest('hex') !== values.sha256)
+  throw new Error('Delivery manifest differs from the trusted digest')
+const manifest = JSON.parse(inventory.toString('utf8'))
 for (const name of ['tailcat-LICENSE', 'go-LICENSE']) {
   await readFile(join(bundle, 'extension/tailcat/notices', name))
   await readFile(join(bundle, 'controller/tailcat/notices', name))
@@ -34,9 +41,22 @@ async function checkTree(directory, prefix) {
     else if (!expected.has(key)) throw new Error(`Uninventoried bundle file: ${key}`)
   }
 }
-await checkTree(join(bundle, 'controller'), 'controller/')
-await checkTree(join(bundle, 'extension'), 'extension/')
-await stat(join(bundle, 'LICENSE'))
+for (const path of [
+  'LICENSE',
+  'extension/manifest.json',
+  'extension/tailcat/main.wasm',
+  'extension/tailcat/wasm_exec.js',
+  'extension/background.js',
+  'controller/bin.js',
+  'controller/tailcat-bin.js',
+  'controller/dist/tailcat-tunnel/controller.js',
+  'controller/tailcat/' + (process.platform === 'win32' ? 'tailcat.exe' : 'tailcat'),
+  'controller/tailcat/' + (process.platform === 'win32' ? 'tailcat-launcher.exe' : 'tailcat-launcher'),
+]) {
+  if (!expected.has(path)) throw new Error('Required artifact missing: ' + path)
+}
+expected.add('delivery.json')
+await checkTree(bundle, '')
 
 // Copy away from the checkout: absolute Windows junctions and missing production
 // dependencies must fail here instead of silently resolving through the repo.

@@ -1,4 +1,4 @@
-import { ConfigurationError, mapURL } from './config.js'
+import { ConfigurationError, isRecord, mapURL } from './config.js'
 import { PUBLIC_DERP_MAP } from './protocol.js'
 
 export type DescriptorV1 = {
@@ -21,9 +21,9 @@ export type DescriptorV2 = {
 }
 export type Descriptor = DescriptorV1 | DescriptorV2
 export function descriptorConfiguration(value: unknown, assertedURL?: string): Descriptor {
-  const d = value as Descriptor
-  if (!d || (d.v !== 1 && d.v !== 2))
+  if (!isRecord(value) || (value.v !== 1 && value.v !== 2))
     throw new ConfigurationError('DESCRIPTOR_VERSION', 'Unsupported descriptor version; update the controller')
+  const d = value
   if (
     JSON.stringify(value).length > 16384 ||
     d.transport !== 'playwriter-tailcat' ||
@@ -32,10 +32,23 @@ export function descriptorConfiguration(value: unknown, assertedURL?: string): D
     !/^tc[A-Za-z0-9_-]{20,8192}$/.test(d.addr)
   )
     throw new ConfigurationError('DESCRIPTOR_INVALID', 'Invalid connection information')
+  let descriptor: Descriptor
   if (d.v === 1) {
     if (d.relayMode !== 'public' || d.derpMapURL !== PUBLIC_DERP_MAP)
       throw new ConfigurationError('DESCRIPTOR_INVALID', 'Unsupported public Tailcat descriptor')
+    descriptor = {
+      v: 1,
+      transport: d.transport,
+      port: d.port,
+      addr: d.addr,
+      relayMode: d.relayMode,
+      derpMapURL: d.derpMapURL,
+    }
   } else if (
+    typeof d.shareId !== 'string' ||
+    typeof d.derpMapSha256 !== 'string' ||
+    typeof d.derpMapURL !== 'string' ||
+    typeof d.regionId !== 'number' ||
     !/^[a-f0-9]{32}$/.test(d.shareId) ||
     !/^[a-f0-9]{64}$/.test(d.derpMapSha256) ||
     !Number.isInteger(d.regionId) ||
@@ -44,16 +57,27 @@ export function descriptorConfiguration(value: unknown, assertedURL?: string): D
     d.derpMapURL !== mapURL(d.derpMapURL)
   ) {
     throw new ConfigurationError('DESCRIPTOR_INVALID', 'Invalid connection configuration')
+  } else {
+    descriptor = {
+      v: 2,
+      transport: d.transport,
+      addr: d.addr,
+      port: d.port,
+      shareId: d.shareId,
+      derpMapURL: d.derpMapURL,
+      derpMapSha256: d.derpMapSha256,
+      regionId: d.regionId,
+    }
   }
   if (assertedURL !== undefined && mapURL(assertedURL) !== d.derpMapURL)
     throw new ConfigurationError(
       'SERVER_MISMATCH',
       'Selected server conflicts with descriptor; use matching connection information',
     )
-  return d
+  return descriptor
 }
 export function validateSessionHello(d: DescriptorV2, value: unknown): number {
-  const hello = value as Record<string, unknown> | undefined
+  const hello = isRecord(value) ? value : undefined
   if (
     !hello ||
     hello.descriptorVersion !== 2 ||

@@ -14,7 +14,7 @@ declare global {
     __playwriterToolbarSetRecording?: (recording: boolean) => void
     __playwriterToolbarStopRecording?: (() => void) | null
     __playwriterToolbarStartRecording?: (() => void) | null
-    __playwriterToolbarSetRemote?: (active: boolean, tailcat?: boolean, browserWide?: boolean) => void
+    __playwriterToolbarSetRemote?: (active: boolean, tailcat?: boolean, hideCopy?: boolean) => void
     __playwriterToolbarStartRemote?: (() => void) | null
     __playwriterToolbarStopRemote?: (() => void) | null
     __playwriterToolbarShowToast?: (msg: string) => void
@@ -1133,9 +1133,9 @@ export function initPlaywriterToolbar(): void {
   }
   updateRemoteBtn()
 
-  function setRemote(active: boolean, tailcat = false, browserWide = false): void {
-    copyPromptItem.hidden = tailcat || browserWide
-    copyIdItem.hidden = browserWide
+  function setRemote(active: boolean, tailcat = false, hideCopy = false): void {
+    copyPromptItem.hidden = tailcat || hideCopy
+    copyIdItem.hidden = hideCopy
     copyIdItem.innerHTML = HASH_SVG + (tailcat ? ' <span>Copy connection information</span>' : ' <span>Copy id</span>')
     remoteActive = active
     hideRemotePanels()

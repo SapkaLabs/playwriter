@@ -17,7 +17,7 @@ import {
 export type TunnelStatus = 'connecting' | 'online' | 'error'
 
 export type TunnelConnectionHandlers = {
-  onMessage(data: string): void | Promise<void>
+  onMessage(data: string | Record<string, unknown>): void | Promise<void>
   onClose(): void
 }
 
@@ -32,7 +32,7 @@ export type RemoteTunnelOptions = {
    */
   onConnectionOpen(connection: {
     id: string
-    send(data: string): void
+    send(data: Record<string, unknown>): void
     canSendScreencastFrame(): boolean
     close(): void
   }): TunnelConnectionHandlers | null
@@ -254,7 +254,7 @@ export class RemoteTunnel {
     const handlers = this.options.onConnectionOpen({
       id: connId,
       send: (data) => {
-        this.send({ type: 'ws_frame', connId, data, binary: false })
+        this.send({ type: 'ws_frame', connId, data: JSON.stringify(data), binary: false })
       },
       canSendScreencastFrame: () => {
         if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -25,7 +26,7 @@ type Input struct {
 }
 
 var invalid = errors.New("MAP_INVALID: invalid configured map")
-var hostname = regexp.MustCompile(`(?i)^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+var hostname = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
 
 func validHost(s string) bool {
 	if len(s) == 0 || len(s) > 253 {
@@ -57,7 +58,9 @@ func ValidURL(s string) bool {
 // a routing override (for example, hostname beside HostName).
 func projectMap(body string) ([]byte, error) {
 	var root map[string]any
-	if json.Unmarshal([]byte(body), &root) != nil {
+	decoder := json.NewDecoder(strings.NewReader(body))
+	decoder.UseNumber()
+	if decoder.Decode(&root) != nil || decoder.Decode(new(any)) != io.EOF {
 		return nil, invalid
 	}
 	regions, ok := root["Regions"].(map[string]any)
@@ -93,11 +96,26 @@ func projectMap(body string) ([]byte, error) {
 				if v == nil && field != "DERPPort" {
 					return nil, invalid
 				}
+				if num, ok := v.(json.Number); ok {
+					f, err := num.Float64()
+					if err != nil {
+						return nil, invalid
+					}
+					v = f
+				}
 				out[field] = v
 			}
 			outNodes = append(outNodes, out)
 		}
-		projected[id] = map[string]any{"RegionID": r["RegionID"], "Nodes": outNodes}
+		regionNumber, ok := r["RegionID"].(json.Number)
+		if !ok {
+			return nil, invalid
+		}
+		regionID, err := regionNumber.Float64()
+		if err != nil {
+			return nil, invalid
+		}
+		projected[id] = map[string]any{"RegionID": regionID, "Nodes": outNodes}
 	}
 	return json.Marshal(map[string]any{"Regions": projected})
 }

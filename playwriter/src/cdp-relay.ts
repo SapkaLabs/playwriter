@@ -2765,14 +2765,23 @@ export async function startPlayWriterCDPRelayServer({
 
     // A browser-wide grant can send ready with zero tabs. Legacy shares announce
     // an anchor and do not send ready.
-    const deadline = Date.now() + 15000
-    while (Date.now() < deadline) {
-      const entry = relayState.findExtensionByStableKey(store.getState(), stableKey)
-      if (entry?.ws && (entry.inventoryReady || entry.connectedTargets.size > 0)) {
-        return entry
+    const ready = await new Promise<relayState.ExtensionEntry | undefined>((resolve) => {
+      const unsubscribe = store.subscribe(checkInventory)
+      const timeout = setTimeout(() => {
+        unsubscribe()
+        resolve(undefined)
+      }, 15_000)
+      function checkInventory() {
+        const entry = relayState.findExtensionByStableKey(store.getState(), stableKey)
+        if (entry?.ws && (entry.inventoryReady || entry.connectedTargets.size > 0)) {
+          clearTimeout(timeout)
+          unsubscribe()
+          resolve(entry)
+        }
       }
-      await new Promise((resolve) => setTimeout(resolve, 200))
-    }
+      checkInventory()
+    })
+    if (ready) return ready
     // A failed `session new` must not leave the dial redialing forever.
     releaseRemoteDialForSession(sessionId)
     const entry = relayState.findExtensionByStableKey(store.getState(), stableKey)

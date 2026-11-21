@@ -1,3 +1,4 @@
+import { acquireAttachmentSlot, TabReconciliation } from './tab-reconciliation'
 declare const process: { env: { PLAYWRITER_PORT: string } }
 // Injected by vite at build time from playwriter/package.json version.
 // CLI/MCP compare this against their own version to warn when the extension is outdated.
@@ -33,11 +34,10 @@ import { handleGhostBrowserCommand, type GhostBrowserCommandParams } from 'playw
 import { RemoteTunnel, type RemoteTunnelOptions, type TunnelStatus } from './remote-tunnel'
 import { TailcatTunnel } from './tailcat-tunnel/index'
 import {
-  ProfileStore,
   findProfile,
   ConfigurationError,
   configurationError,
-  type ProfileMutation,
+  parseProfileMutation,
 } from 'playwriter/src/tailcat-tunnel/config'
 import { fetchDERPMap } from 'playwriter/src/tailcat-tunnel/map'
 import { setTailcatMapFixture, tailcatMapRequests } from './tailcat-tunnel/test-controls'
@@ -49,6 +49,7 @@ import {
 } from './tailcat-tunnel/test-controls'
 import {
   canReattach,
+  debuggerAttachment,
   endTabSession,
   recordInitScript,
   recordSetupCommand,
@@ -86,6 +87,7 @@ import {
   tailcatProfiles,
   type ActiveConnection,
   type ConnectionReply,
+  serialPreferences,
   type ConnectionRequest,
   type LocalConnection,
   type RemoteRoute,
@@ -356,7 +358,9 @@ type RemoteTunnelRuntime = { tunnelId: string; scope: RemoteTunnelScope } & (
 )
 let remoteTunnel: RemoteTunnelRuntime | null = null
 let remoteCleanup: Promise<unknown> | undefined
-let settingsTransition: { kind: 'connecting' | 'disconnecting'; name: string } | undefined
+let settingsTransition:
+  | { kind: 'connecting' | 'disconnecting'; name: string; route: Route; cancelled: boolean; done: Promise<void> }
+  | undefined
 let tailcatLogScopes = 0
 
 // Keep inherited diagnostics from serializing browser data during a public
@@ -378,26 +382,27 @@ let tailcatCleanupFailed = false
 let tailcatDisposal: Promise<void> = Promise.resolve()
 let tailcatStartupTimer: ReturnType<typeof setTimeout> | undefined
 
-async function changeTailcatProfile(change: ProfileMutation, stopActive: boolean): Promise<unknown> {
+async function changeTailcatProfile(value: unknown, stopActive: boolean): Promise<unknown> {
+  const change = parseProfileMutation(value)
   if (tailcatChanging || tailcatStopping || tailcatCleanupFailed)
     throw new ConfigurationError('CONFIG_BUSY', 'Wait for sharing cleanup or reload the extension')
   tailcatChanging = true
   try {
-    const current = await tailcatProfiles.read()
-    // Validate all form fields/revisions before revoking an active share.
-    await new ProfileStore({ read: async () => current, write: async () => {} }).update(change)
-    const legacyTailcat = getLegacyTailcat()
-    const changesActive =
-      change.action === 'select' ||
-      (legacyTailcat?.profileId === change.id && change.action !== 'add') ||
-      tailcatStarting
-    if (changesActive && (remoteTunnel || tailcatStarting)) {
-      if (!stopActive || (remoteTunnel && !legacyTailcat))
-        throw new ConfigurationError('SHARE_ACTIVE', 'Stop sharing before changing this server')
-      stopRemoteControl()
-      await tailcatDisposal
-    }
-    return await tailcatProfiles.update(change)
+    return await serialPreferences(() =>
+      tailcatProfiles.update(change, async () => {
+        const legacyTailcat = getLegacyTailcat()
+        const changesActive =
+          change.action === 'select' ||
+          (legacyTailcat?.profileId === change.id && change.action !== 'add') ||
+          tailcatStarting
+        if (changesActive && (remoteTunnel || tailcatStarting)) {
+          if (!stopActive || (remoteTunnel && !legacyTailcat))
+            throw new ConfigurationError('SHARE_ACTIVE', 'Stop sharing before changing this server')
+          stopRemoteControl()
+          await tailcatDisposal
+        }
+      }),
+    )
   } finally {
     tailcatChanging = false
   }
@@ -442,7 +447,11 @@ const LOCAL_ACCESS_STOPPED = 'Local access was disconnected.'
 
 type TabGroup = Pick<TabInfo, 'groupTitle' | 'groupKey' | 'groupColor'>
 type BrowserTabOrigin = 'discovered' | 'created'
-type BrowserEnrollment<R extends Route = Route> = { route: R; tabs: Map<number, BrowserTabOrigin> }
+type BrowserEnrollment<R extends Route = Route> = {
+  route: R
+  tabs: Map<number, BrowserTabOrigin>
+  unavailable: Set<number>
+}
 let browserEnrollment: BrowserEnrollment | undefined
 function isRemoteEnrollment(enrollment: BrowserEnrollment | undefined): enrollment is BrowserEnrollment<RemoteRoute> {
   return enrollment !== undefined && enrollment.route !== 'local'
@@ -511,7 +520,8 @@ class ConnectionManager {
       this.legacyAccess =
         typeof allowed === 'boolean' ? allowed : __PLAYWRITER_AUTO_CONNECT_LOCAL__ || import.meta.env.TESTING
       restoreOwnedTabGroups(stored[OWNED_TAB_GROUPS_KEY])
-      if (stored[BROWSER_ACCESS_KEY] === true) browserEnrollment = { route: 'local', tabs: new Map() }
+      if (stored[BROWSER_ACCESS_KEY] === true)
+        browserEnrollment = { route: 'local', tabs: new Map(), unavailable: new Set() }
     })
     .catch((error) => logger.debug('Could not restore Local access:', error))
   private transition: 'connecting' | 'disconnecting' | undefined
@@ -540,7 +550,12 @@ class ConnectionManager {
     if (!this.allowsLocalAccess) return { kind: 'disconnected' }
     if (this.ws?.readyState !== WebSocket.OPEN || this.connectionPromise) return { kind: 'reconnecting' }
     const tabs = Array.from(store.getState().tabs.values()).filter((tab) => tab.state === 'connected').length
-    return { kind: 'connected', scope: browserEnrollment?.route === 'local' ? 'browser' : 'tab', tabs }
+    return {
+      kind: 'connected',
+      scope: browserEnrollment?.route === 'local' ? 'browser' : 'tab',
+      tabs,
+      unavailable: browserEnrollment?.unavailable.size ?? 0,
+    }
   }
 
   async allowFromTab(): Promise<boolean> {
@@ -561,7 +576,7 @@ class ConnectionManager {
     this.transition = 'connecting'
     try {
       await waitForRouteCleanup(this.cleanup)
-      browserEnrollment = { route: 'local', tabs: new Map() }
+      browserEnrollment = { route: 'local', tabs: new Map(), unavailable: new Set() }
       if (store.getState().connectionState === 'extension-replaced') {
         store.setState({ connectionState: 'idle', errorText: undefined })
       }
@@ -991,7 +1006,7 @@ globalThis.getExtensionState = () => store.getState()
 // @ts-ignore
 globalThis.startRemoteControlForActiveTab = startRemoteControlForActiveTab
 // @ts-ignore
-globalThis.stopRemoteControl = stopRemoteControl
+globalThis.stopRemoteControl = stopRemoteByUser
 // @ts-ignore
 globalThis.getRemoteControlState = getRemoteControlState
 // @ts-ignore
@@ -1847,6 +1862,7 @@ async function handleCommand(
       // Keep Runtime.enable bound to the incoming child sessionId for OOPIF iframes.
       // If we send Runtime.enable on the tab root session, child iframe targets never
       // emit Runtime.executionContextCreated and frame locators can hang.
+      const attachment = debuggerAttachment(debuggee.tabId)
       const runtimeSession: chrome.debugger.DebuggerSession = {
         ...debuggee,
         sessionId: msg.params.sessionId !== targetTab?.sessionId ? msg.params.sessionId : undefined,
@@ -1864,9 +1880,11 @@ async function handleCommand(
         logger.debug('Error disabling Runtime (ignoring):', e)
       }
       assertActive()
+      if (debuggerAttachment(debuggee.tabId) !== attachment) throw new Error('Debugger attachment changed')
       const result = await sendCommandWithTimeout(runtimeSession, 'Runtime.enable', msg.params.params, 10000)
-      if (!runtimeSession.sessionId) {
-        recordSetupCommand({ tabId: debuggee.tabId, method: 'Runtime.enable', params: msg.params.params })
+      assertActive()
+      if (attachment && !runtimeSession.sessionId) {
+        recordSetupCommand({ attachment, tabId: debuggee.tabId, method: 'Runtime.enable', params: msg.params.params })
       }
       return result
     }
@@ -1936,20 +1954,23 @@ async function handleCommand(
     : msg.params.params
   const timeout = FAST_CDP_COMMAND_TIMEOUT_MS.get(method)
   assertActive()
+  const attachment = debuggerAttachment(debuggee.tabId)
   const result = timeout
     ? await sendCommandWithTimeout(debuggerSession, method, params, timeout)
     : await chrome.debugger.sendCommand(debuggerSession, method, params)
-  if (!isRootSession) {
+  assertActive()
+  if (!isRootSession || !attachment) {
     return result
   }
   if (method === 'Page.addScriptToEvaluateOnNewDocument') {
     return recordInitScript({
+      attachment,
       tabId: debuggee.tabId,
       params: msg.params.params,
       result: result as Protocol.Page.AddScriptToEvaluateOnNewDocumentResponse,
     })
   }
-  recordSetupCommand({ tabId: debuggee.tabId, method, params: msg.params.params })
+  recordSetupCommand({ attachment, tabId: debuggee.tabId, method, params: msg.params.params })
   return result
 }
 
@@ -2116,13 +2137,13 @@ function onDebuggerDetach(source: chrome.debugger.Debuggee, reason: `${chrome.de
   if (reason === chrome.debugger.DetachReason.TARGET_CLOSED && tab?.state === 'connected') {
     const reattach = reattachTab({ tabId, tab })
       .then((reattached) => {
-        if (!reattached) {
+        if (reattached === 'lost') {
           dropTab()
         }
         return reattached
       })
       .finally(() => {
-        tabReattaches.delete(tabId)
+        if (tabReattaches.get(tabId) === reattach) tabReattaches.delete(tabId)
       })
     tabReattaches.set(tabId, reattach)
     return
@@ -2133,17 +2154,27 @@ function onDebuggerDetach(source: chrome.debugger.Debuggee, reason: `${chrome.de
 
 // Chrome detached the tab because another extension injected its iframe (see session-reattach.ts).
 // Reattach with the same sessionId and restore the session so the Playwright page stays valid.
-const tabReattaches = new Map<number, Promise<boolean>>()
+type Reattachment = 'restored' | 'superseded' | 'lost'
+const tabReattaches = new Map<number, Promise<Reattachment>>()
 
-async function reattachTab({ tabId, tab }: { tabId: number; tab: TabInfo }): Promise<boolean> {
+async function reattachTab({ tabId, tab }: { tabId: number; tab: TabInfo }): Promise<Reattachment> {
   const revocation = connectionManager.revocation
   const { sessionId, targetId } = tab
   if (!sessionId || !targetId) {
-    return false
+    return 'lost'
   }
   if (!canReattach(tabId)) {
     logger.warn(`Not reattaching tab ${tabId}: too many reattaches in a short time`)
-    return false
+    return 'lost'
+  }
+
+  const attachment = debuggerAttachment(tabId)
+  const owner = remoteTunnel && isRemoteOwnedTab({ runtime: remoteTunnel, tabId }) ? remoteTunnel : undefined
+  const current = () =>
+    debuggerAttachment(tabId) === attachment &&
+    (owner ? remoteTunnel === owner : connectionManager.revocation === revocation)
+  const assertCurrent = () => {
+    if (!current()) throw new Error('Debugger attachment changed')
   }
 
   // Remote objects (like Playwright's cached utility script) died with the old session.
@@ -2159,9 +2190,11 @@ async function reattachTab({ tabId, tab }: { tabId: number; tab: TabInfo }): Pro
   logger.warn(`Reattaching debugger to tab ${tabId} after unexpected detach`)
   try {
     await chrome.tabs.get(tabId)
+    assertCurrent()
     await removeRestrictedIframes(tabId)
-    if (revocation !== connectionManager.revocation && remoteTunnel === null) return false
-    const { targetInfo } = await attachTab(tabId, { skipAttachedEvent: true, sessionId })
+    assertCurrent()
+    const { targetInfo } = await attachTab(tabId, { skipAttachedEvent: true, sessionId, assertActive: assertCurrent })
+    assertCurrent()
     if (targetInfo.targetId !== targetId) {
       throw new Error(`targetId changed after reattach: ${targetId} -> ${targetInfo.targetId}`)
     }
@@ -2170,6 +2203,7 @@ async function reattachTab({ tabId, tab }: { tabId: number; tab: TabInfo }): Pro
       { tabId },
       'Page.getFrameTree',
     )) as Protocol.Page.GetFrameTreeResponse
+    assertCurrent()
     takeRemovedFrameIds({ tabId, frameTree }).forEach((frameId) => {
       sendMessage({
         method: 'forwardCDPEvent',
@@ -2179,19 +2213,24 @@ async function reattachTab({ tabId, tab }: { tabId: number; tab: TabInfo }): Pro
 
     const failures = await replaySetup({
       tabId,
-      send: (method, params) => {
-        return sendCommandWithTimeout({ tabId }, method, params, 10000)
+      send: async (method, params) => {
+        assertCurrent()
+        const result = await sendCommandWithTimeout({ tabId }, method, params, 10000)
+        assertCurrent()
+        return result
       },
     })
+    assertCurrent()
     failures.forEach(({ method, error }) => {
       logger.warn('Failed to replay CDP command after reattach:', method, 'tab:', tabId, error)
     })
     logger.warn(`Reattached debugger to tab ${tabId}`)
-    return true
+    return 'restored'
   } catch (error) {
+    if (!current()) return 'superseded'
     logger.warn('Failed to reattach debugger to tab:', tabId, error)
     chrome.debugger.detach({ tabId }).catch(() => {})
-    return false
+    return 'lost'
   }
 }
 
@@ -2330,6 +2369,7 @@ async function attachTabDebugger(
     }
   }
   let debuggerAttached = false
+  const releaseSlot = await acquireAttachmentSlot()
 
   try {
     logger.debug('Attaching debugger to tab:', tabId)
@@ -2473,6 +2513,8 @@ async function attachTabDebugger(
       await chrome.debugger.detach(debuggee).catch(() => {})
     }
     throw error
+  } finally {
+    releaseSlot()
   }
 }
 
@@ -2566,16 +2608,11 @@ function syncToolbarState(tabId: number): void {
     .executeScript({
       target: { tabId, allFrames: false },
       world: 'ISOLATED',
-      func: (recording: boolean, remoteActive: boolean, tailcat: boolean, browserWide: boolean) => {
+      func: (recording: boolean, remoteActive: boolean, tailcat: boolean, hideCopy: boolean) => {
         window.__playwriterToolbarSetRecording?.(recording)
-        window.__playwriterToolbarSetRemote?.(remoteActive, tailcat, browserWide)
+        window.__playwriterToolbarSetRemote?.(remoteActive, tailcat, hideCopy)
       },
-      args: [
-        recorderActive,
-        remoteTunnel !== null,
-        remoteTunnel?.route === 'tailcat',
-        remoteTunnel?.scope.kind === 'browser',
-      ],
+      args: [recorderActive, sharingActive(), remoteTunnel?.route === 'tailcat', !canCopyTabGrant()],
     })
     .catch(() => {})
 }
@@ -2612,10 +2649,10 @@ function setRemoteStateInAllTabs(active: boolean): void {
       .executeScript({
         target: { tabId, allFrames: false },
         world: 'ISOLATED',
-        func: (on: boolean, tailcat: boolean, browserWide: boolean) => {
-          window.__playwriterToolbarSetRemote?.(on, tailcat, browserWide)
+        func: (on: boolean, tailcat: boolean, hideCopy: boolean) => {
+          window.__playwriterToolbarSetRemote?.(on, tailcat, hideCopy)
         },
-        args: [active, remoteTunnel?.route === 'tailcat', remoteTunnel?.scope.kind === 'browser'],
+        args: [active, remoteTunnel?.route === 'tailcat', !canCopyTabGrant()],
       })
       .catch(() => {})
   }
@@ -3052,7 +3089,9 @@ async function startRemoteTunnel(
   const restoredId = options.route === 'hosted' ? options.tunnelId : undefined
   const tunnelId = restoredId ?? generateTunnelId()
   const scope: RemoteTunnelScope =
-    target.kind === 'browser' ? { kind: 'browser', enrollment: { route, tabs: new Map() } } : target
+    target.kind === 'browser'
+      ? { kind: 'browser', enrollment: { route, tabs: new Map(), unavailable: new Set<number>() } }
+      : target
   let settleStartup: (online: boolean) => void = () => {}
   const online = new Promise<boolean>((resolve) => {
     settleStartup = resolve
@@ -3068,9 +3107,7 @@ async function startRemoteTunnel(
         runtime.status = status
       } else if (status === 'online') {
         clearTimeout(tailcatStartupTimer)
-        if (runtime.status !== 'connected') runtime.status = 'ready'
-      } else {
-        runtime.status = status === 'error' ? 'disconnected' : 'starting'
+        if (runtime.status === 'starting') runtime.status = 'ready'
       }
       if (status === 'online') settleStartup(true)
       logger.debug('Remote tunnel status:', status, detail || '')
@@ -3087,7 +3124,7 @@ async function startRemoteTunnel(
           if (isScreencastFrame && !virtualConn.canSendScreencastFrame()) {
             return
           }
-          virtualConn.send(JSON.stringify(message))
+          virtualConn.send(message)
         },
       }
       remoteRelayConnections.set(connKey, conn)
@@ -3098,9 +3135,9 @@ async function startRemoteTunnel(
         .catch(() => virtualConn.close())
       return {
         onMessage: (data) => {
-          let parsed: any
+          let parsed: unknown
           try {
-            parsed = JSON.parse(data)
+            parsed = typeof data === 'string' ? JSON.parse(data) : data
           } catch {
             return
           }
@@ -3114,6 +3151,7 @@ async function startRemoteTunnel(
         },
         onClose: () => {
           active = false
+          if (remoteTunnel === runtime && runtime.route === 'tailcat') runtime.status = 'disconnected'
           remoteRelayConnections.delete(connKey)
         },
       }
@@ -3130,6 +3168,7 @@ async function startRemoteTunnel(
             deadline: options.deadline,
             keepAlive: scope.kind === 'browser',
             ensureOffscreen: ensureOffscreenDocument,
+            onDescriptor: updateSharingMenus,
             onFatal: (reason) => {
               if (remoteTunnel !== runtime) return
               startupFailure = reason
@@ -3153,7 +3192,6 @@ async function startRemoteTunnel(
     void enrollBrowserTabs()
     tunnel.start()
     updateSharingMenus()
-    setRemoteStateInAllTabs(true)
     if (!restoredId) {
       const ready =
         runtime.route === 'tailcat'
@@ -3177,6 +3215,7 @@ async function startRemoteTunnel(
     }
     if (remoteTunnel !== runtime) throw new Error(REMOTE_CONTROL_STOPPED_ERROR)
     await persistRemoteTunnel()
+    if (remoteTunnel !== runtime) throw new Error(REMOTE_CONTROL_STOPPED_ERROR)
     return { url: tunnel.url, started: true, id: tunnelId }
   }
   const { anchorTabId } = scope
@@ -3235,7 +3274,6 @@ async function startRemoteTunnel(
   tunnel.start()
   void persistRemoteTunnel()
   updateSharingMenus()
-  setRemoteStateInAllTabs(true)
   logger.log('Remote control started, anchor tab', anchorTabId)
   return { url: tunnel.url, started: true, id: tunnelId }
 }
@@ -3243,6 +3281,28 @@ async function startRemoteTunnel(
 // Closes the tunnel (and every tunneled relay connection) immediately. Tabs the
 // remote caused to attach are detached and left open; other tabs stay attached
 // for the local relay.
+function pendingRemoteConnect(): boolean {
+  return (
+    settingsTransition?.kind === 'connecting' && settingsTransition.route !== 'local' && !settingsTransition.cancelled
+  )
+}
+
+function sharingActive(): boolean {
+  return remoteTunnel !== null || tailcatStarting || pendingRemoteConnect()
+}
+
+function stopRemoteByUser(): boolean {
+  const pending = pendingRemoteConnect()
+  if (pending && settingsTransition) settingsTransition.cancelled = true
+  if (!remoteTunnel) {
+    // A persisted Stop menu can wake a worker before its restore has run.
+    // Queue the tombstone now, even when the live runtime is still absent.
+    remoteCleanup = Promise.all([remoteCleanup, persistRemoteTunnel({ required: true })])
+    void remoteCleanup.catch(() => logger.error('Could not persist Stop sharing'))
+  }
+  return stopRemoteControl() || pending
+}
+
 function stopRemoteControl(): boolean {
   ++tailcatEpoch
   tailcatStarting = false
@@ -3254,7 +3314,6 @@ function stopRemoteControl(): boolean {
   }
   remoteTunnel = null
   if (runtime.route === 'tailcat') tailcatFailure = null
-  setRemoteStateInAllTabs(false)
   updateSharingMenus()
   let transportClosed = Promise.resolve()
   if (runtime.route === 'tailcat') {
@@ -3308,9 +3367,10 @@ function stopRemoteControl(): boolean {
 
 // Rebuild the tunnel after a service-worker restart from the persisted evidence.
 // Reuses the same tunnelId so the shared id keeps working across SW restarts.
-async function restoreRemoteTunnelAfterRestart(): Promise<void> {
+async function restoreRemoteTunnelAfterRestart(epoch: number): Promise<void> {
   try {
     const stored = await chrome.storage.session.get(REMOTE_TUNNEL_STORAGE_KEY)
+    if (epoch !== tailcatEpoch || remoteTunnel || settingsTransition) return
     const entry: unknown = stored[REMOTE_TUNNEL_STORAGE_KEY]
     if (
       !entry ||
@@ -3349,12 +3409,14 @@ async function restoreRemoteTunnelAfterRestart(): Promise<void> {
         return (await tabExists(tabId)) ? tabId : undefined
       }),
     )
+    if (epoch !== tailcatEpoch || remoteTunnel || settingsTransition) return
     await startRemoteControl(entry.anchorTabId, {
       route: 'hosted',
       tunnelId: entry.tunnelId,
       remoteTabIds: existing.filter(isTruthy),
     })
   } catch {
+    if (epoch !== tailcatEpoch || settingsTransition) return
     logger.error('Failed to restore remote control')
     if (remoteTunnel?.scope.kind === 'browser') stopRemoteControl()
     else await persistRemoteTunnel()
@@ -3481,11 +3543,41 @@ function dropBrowserTab(tabId: number): Promise<void> | undefined {
 
 function detachBrowserTabs(enrollment: BrowserEnrollment | undefined) {
   return Promise.allSettled(
-    [...(enrollment?.tabs.keys() ?? [])].flatMap((tabId) => [dropBrowserTab(tabId), inFlightTabAttaches.get(tabId)]),
+    [...(enrollment?.tabs.keys() ?? [])].flatMap((tabId) => [
+      dropBrowserTab(tabId),
+      inFlightTabAttaches.get(tabId),
+      tabReattaches.get(tabId),
+    ]),
   )
 }
 
-async function reconcileBrowserTab(tabId: number): Promise<void> {
+const enrollmentQueue = new TabReconciliation(reconcileNow)
+function reconcileBrowserTab(tabId: number): Promise<void> {
+  return browserEnrollment ? enrollmentQueue.schedule(tabId) : Promise.resolve()
+}
+
+// A tab can omit its URL with production permissions. Debugger targets can
+// identify the page without attaching to restricted or unknown tabs.
+let targetUrls: Promise<Map<number, string>> | undefined
+function visibleTargetUrls() {
+  if (!targetUrls) {
+    targetUrls = chrome.debugger
+      .getTargets()
+      .then(
+        (targets) =>
+          new Map(
+            targets.flatMap((target) =>
+              target.type === 'page' && target.tabId !== undefined ? [[target.tabId, target.url] as const] : [],
+            ),
+          ),
+      )
+      .finally(() => {
+        targetUrls = undefined
+      })
+  }
+  return targetUrls
+}
+async function reconcileNow(tabId: number): Promise<void> {
   const enrollment = browserEnrollment
   if (!enrollment || !canEnrollBrowserTabs(enrollment)) return
   try {
@@ -3493,6 +3585,11 @@ async function reconcileBrowserTab(tabId: number): Promise<void> {
     const tab = await chrome.tabs.get(tabId)
     const win = await chrome.windows.get(tab.windowId)
     if (!canEnrollBrowserTabs(enrollment)) return
+    const regular = !tab.incognito && !win.incognito && win.type === 'normal'
+    const url = tab.url ?? (regular ? (await visibleTargetUrls()).get(tabId) : undefined)
+    if (!canEnrollBrowserTabs(enrollment)) return
+    enrollment.unavailable.delete(tabId)
+    if (regular && !url) enrollment.unavailable.add(tabId)
     const currentTabs = store.getState().tabs
     const current = currentTabs.get(tabId)
     const sourceId = popupSourceTabMap.get(tabId) ?? tab.openerTabId
@@ -3503,7 +3600,7 @@ async function reconcileBrowserTab(tabId: number): Promise<void> {
       tab.incognito ||
       win.incognito ||
       win.type !== 'normal' ||
-      (!isBrowserTabUrl(tab.url, origin) && !(tab.url === undefined && origin === 'created' && current)) ||
+      (!isBrowserTabUrl(url, origin) && !(url === undefined && origin === 'created' && current)) ||
       (tab.pendingUrl && !isBrowserTabUrl(tab.pendingUrl, origin))
     ) {
       if (enrollment.tabs.has(tabId)) await dropBrowserTab(tabId)
@@ -3539,7 +3636,10 @@ async function reconcileBrowserTab(tabId: number): Promise<void> {
         },
       })
     } catch (error) {
-      if (enrollment === browserEnrollment) await dropBrowserTab(tabId)
+      if (enrollment === browserEnrollment) {
+        enrollment.unavailable.add(tabId)
+        await dropBrowserTab(tabId)
+      }
       logger.debug('Could not enroll browser tab:', tabId, error)
     }
   } catch (error) {
@@ -3754,6 +3854,7 @@ function updateIconsForStoreChange({ state, prevState }: { state: ExtensionState
 }
 
 async function onTabRemoved(tabId: number): Promise<void> {
+  browserEnrollment?.unavailable.delete(tabId)
   popupSourceTabMap.delete(tabId)
   browserEnrollment?.tabs.delete(tabId)
   deferredBrowserTabs.delete(tabId)
@@ -3873,7 +3974,10 @@ chrome.debugger.onDetach.addListener(onDebuggerDetach)
 
 // Wait for debugger cleanup and saved ownership before restoring remote tabs.
 const debuggerReset = resetDebugger().catch((error) => logger.debug('Could not reset browser debuggers:', error))
-const remoteRestore = Promise.all([debuggerReset, connectionManager.accessReady]).then(restoreRemoteTunnelAfterRestart)
+const restoreEpoch = tailcatEpoch
+const remoteRestore = Promise.all([debuggerReset, connectionManager.accessReady]).then(() =>
+  restoreRemoteTunnelAfterRestart(restoreEpoch),
+)
 void remoteRestore
   .finally(() => {
     // Startup sync: clean leftover managed groups from a previous SW/browser
@@ -3998,10 +4102,14 @@ function updateContextMenuVisibility(): void {
   updateMenus([[MENU.copyReactSource, { visible: isConnected }]])
 }
 
+function canCopyTabGrant(): boolean {
+  return remoteTunnel?.scope.kind === 'tab' && Boolean(remoteTunnel.tunnel.url)
+}
+
 function updateSharingMenus(): void {
-  const sharing = remoteTunnel !== null || tailcatStarting
+  const sharing = sharingActive()
   const tailcat = remoteTunnel?.route === 'tailcat' || tailcatStarting
-  const canCopy = sharing && remoteTunnel?.scope.kind !== 'browser'
+  const canCopy = canCopyTabGrant()
   updateMenus([
     [MENU.separator, { visible: sharing }],
     [MENU.copyRemotePrompt, { visible: canCopy && !tailcat }],
@@ -4016,6 +4124,7 @@ function updateSharingMenus(): void {
     ],
     [MENU.stopSharing, { visible: sharing }],
   ])
+  setRemoteStateInAllTabs(sharing)
 }
 updateSharingMenus()
 
@@ -4265,9 +4374,8 @@ chrome.runtime.onInstalled.addListener((details) => {
   }
 })
 
-function serializeTabs(tabs: Map<number, TabInfo>): string {
-  return JSON.stringify(Array.from(tabs.entries()))
-}
+let lastGroupInputs = '[]'
+let groupSyncQueued = false
 
 store.subscribe((state, prevState) => {
   logger.log(state)
@@ -4278,12 +4386,29 @@ store.subscribe((state, prevState) => {
       return !state.tabs.has(tabId)
     })
     .forEach(endTabSession)
-  const tabsChanged = serializeTabs(state.tabs) !== serializeTabs(prevState.tabs)
-  if (tabsChanged) {
-    tabGroupQueue = tabGroupQueue.then(syncTabGroup).catch((e) => {
-      logger.debug('syncTabGroup error:', e)
+  if (state.tabs === prevState.tabs && state.connectionState === prevState.connectionState) return
+  const groups = Array.from(state.tabs, ([id, tab]) =>
+    isUngroupedBrowserTab(id, tab)
+      ? null
+      : [
+          id,
+          tab.state === 'connected' || (tab.state === 'connecting' && state.connectionState === 'connected'),
+          tab.groupTitle,
+          tab.groupColor,
+        ],
+  ).filter(Boolean)
+  const inputs = JSON.stringify(groups)
+  if (inputs === lastGroupInputs) return
+  lastGroupInputs = inputs
+  if (groupSyncQueued) return
+  groupSyncQueued = true
+  tabGroupQueue = tabGroupQueue
+    .then(async () => {
+      groupSyncQueued = false
+      await syncTabGroup()
     })
-  }
+    .catch((error) => logger.debug('syncTabGroup error:', error))
+
 })
 
 logger.debug(`Using relay host: ${RELAY_HOST}, port: ${RELAY_PORT}`)
@@ -4655,7 +4780,7 @@ chrome.windows.onCreated.addListener(async (popupWindow) => {
 async function runMenuAction(info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab): Promise<void> {
   // Revocation must be processed even without a usable page/tab/toolbar.
   if (info.menuItemId === MENU.stopSharing) {
-    stopRemoteControl()
+    stopRemoteByUser()
     return
   }
   if (info.menuItemId === MENU.publicSharing) {
@@ -4897,15 +5022,22 @@ async function stopRemoteForSettings(): Promise<void> {
 }
 
 function isRemoteOnline(runtime: RemoteTunnelRuntime): boolean {
-  return runtime.route === 'hosted'
-    ? runtime.status === 'online'
-    : runtime.scope.kind === 'browser'
-      ? runtime.tunnel.isReady
-      : runtime.status === 'ready' || runtime.status === 'connected'
+  return runtime.route === 'hosted' ? runtime.status === 'online' : Boolean(runtime.tunnel.url)
 }
 
 async function getSettingsConnection(): Promise<ActiveConnection> {
-  if (settingsTransition) return { kind: 'transition', phase: settingsTransition.kind, name: settingsTransition.name }
+  if (settingsTransition)
+    return {
+      kind: 'transition',
+      phase: settingsTransition.kind,
+      name: settingsTransition.name,
+      cancellable: pendingRemoteConnect(),
+      descriptorReady:
+        pendingRemoteConnect() &&
+        remoteTunnel?.route === 'tailcat' &&
+        remoteTunnel.scope.kind === 'browser' &&
+        Boolean(remoteTunnel.tunnel.url),
+    }
   const local = await connectionManager.localStatus()
   if (!remoteTunnel) return local
   const { scope, route } = remoteTunnel
@@ -4914,9 +5046,19 @@ async function getSettingsConnection(): Promise<ActiveConnection> {
     const tabs = Array.from(scope.enrollment.tabs.keys()).filter(
       (tabId) => store.getState().tabs.get(tabId)?.state === 'connected',
     ).length
-    if (route === 'hosted') return { kind: 'remote', route, scope: 'browser', online, tabs }
+    if (route === 'hosted')
+      return { kind: 'remote', route, scope: 'browser', online, unavailable: scope.enrollment.unavailable.size, tabs }
     if (remoteTunnel.source === 'settings') {
-      return { kind: 'remote', route, scope: 'browser', online, tabs, server: serverChoice(remoteTunnel.server) }
+      return {
+        kind: 'remote',
+        route,
+        scope: 'browser',
+        online,
+        unavailable: scope.enrollment.unavailable.size,
+        tabs,
+        phase: remoteTunnel.tunnel.relayDisconnected ? 'relay-unavailable' : remoteTunnel.status,
+        server: serverChoice(remoteTunnel.server),
+      }
     }
   }
   return {
@@ -4939,7 +5081,11 @@ async function handleConnectionSettings(request: ConnectionRequest): Promise<Con
       break
     case 'copy-connection': {
       const runtime = remoteTunnel
-      if (settingsTransition || runtime?.scope.kind !== 'browser' || !isRemoteOnline(runtime)) {
+      if (
+        (settingsTransition && !(pendingRemoteConnect() && runtime?.route === 'tailcat')) ||
+        runtime?.scope.kind !== 'browser' ||
+        !isRemoteOnline(runtime)
+      ) {
         return { kind: 'error', message: 'The browser-wide connection is unavailable.' }
       }
       return runtime.route === 'tailcat'
@@ -4966,13 +5112,26 @@ async function handleConnectionSettings(request: ConnectionRequest): Promise<Con
           break
       }
       connectionSettingsError = ''
-      settingsTransition = { kind: 'connecting', name: routeName(route, selected) }
+      let finish!: () => void
+      const done = new Promise<void>((resolve) => {
+        finish = resolve
+      })
+      const transition = (settingsTransition = {
+        kind: 'connecting',
+        name: routeName(route, selected),
+        route,
+        cancelled: false,
+        done,
+      })
+      updateSharingMenus()
       try {
         await stopRemoteForSettings()
+        if (settingsTransition !== transition || transition.cancelled) break
         if (route === 'local') {
           await connectionManager.connectFromSettings()
         } else {
           await connectionManager.disconnectFromSettings({ all: true })
+          if (settingsTransition !== transition || transition.cancelled) break
           if (route === 'tailcat' && selected) {
             if (__PLAYWRITER_TAILCAT_ENABLED__) {
               await startRemoteTunnel({ kind: 'browser' }, { route, source: 'settings', server: selected })
@@ -4984,6 +5143,7 @@ async function handleConnectionSettings(request: ConnectionRequest): Promise<Con
           }
         }
       } catch (error) {
+        if (settingsTransition !== transition || transition.cancelled) break
         const cleanupFailed = error instanceof ConfigurationError && error.code === 'ROUTE_CLEANUP_FAILED'
         const cleaned = cleanupFailed
           ? false
@@ -5005,19 +5165,23 @@ async function handleConnectionSettings(request: ConnectionRequest): Promise<Con
           connectionSettingsError = `Could not connect through ${routeName(route, selected)}. Try again.`
         }
       } finally {
-        settingsTransition = undefined
+        if (settingsTransition === transition) settingsTransition = undefined
+        finish()
+        updateSharingMenus()
       }
       break
     }
     case 'disconnect': {
-      if (settingsTransition) break
-      const route = remoteTunnel?.route ?? 'local'
+      const cancellingConnect = pendingRemoteConnect()
+      if (settingsTransition && !cancellingConnect) break
+      const route = settingsTransition?.route ?? remoteTunnel?.route ?? 'local'
       const server =
         remoteTunnel?.route === 'tailcat' && remoteTunnel.source === 'settings' ? remoteTunnel.server : undefined
       connectionSettingsError = ''
-      settingsTransition = { kind: 'disconnecting', name: routeName(route, server) }
+      const done = settingsTransition?.done ?? Promise.resolve()
+      settingsTransition = { kind: 'disconnecting', name: routeName(route, server), route, cancelled: false, done }
       try {
-        if (remoteTunnel || tailcatStarting) {
+        if (remoteTunnel || tailcatStarting || cancellingConnect) {
           await stopRemoteForSettings()
         } else {
           await connectionManager.disconnectFromSettings()
@@ -5025,7 +5189,9 @@ async function handleConnectionSettings(request: ConnectionRequest): Promise<Con
       } catch {
         connectionSettingsError = 'Previous connection cleanup is incomplete. Try again or reload the extension.'
       } finally {
+        await done
         settingsTransition = undefined
+        updateSharingMenus()
       }
       break
     }
@@ -5127,7 +5293,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             : tailcatStarting
               ? 'starting'
               : legacyTailcat
-                ? legacyTailcat.status
+                ? legacyTailcat.tunnel.relayDisconnected
+                  ? 'disconnected'
+                  : legacyTailcat.status
                 : remoteTunnel
                   ? 'another share is active'
                   : tailcatFailure
@@ -5277,7 +5445,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!tabId) {
       return false
     }
-    stopRemoteControl()
+    stopRemoteByUser()
     void toastTab(tabId, 'Sharing stopped')
     playToolbarSound(tabId, 'click')
     return false

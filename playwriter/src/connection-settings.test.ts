@@ -14,8 +14,6 @@ import { expect, test } from 'vitest'
 import { WebSocket as NodeWebSocket, WebSocketServer } from 'ws'
 import { z } from 'zod'
 import { startPlayWriterCDPRelayServer } from './cdp-relay.js'
-import { createCdpLogger } from './cdp-log.js'
-import { createFileLogger } from './create-logger.js'
 import { parseRemoteControlUrl } from './remote-control.js'
 import { descriptorConfiguration } from './tailcat-tunnel/descriptor.js'
 import { PUBLIC_DERP_MAP } from './tailcat-tunnel/protocol.js'
@@ -28,7 +26,10 @@ const extensionRequire = createRequire(join(extensionDir, 'package.json'))
 
 async function runCli(relayPort: number, directory: string, args: string[]) {
   try {
-    const { stdout, stderr } = await exec(process.execPath, ['--import', 'tsx', 'playwriter/src/cli.ts', ...args], {
+    const entry = process.env.PLAYWRITER_TEST_CLI
+      ? [process.env.PLAYWRITER_TEST_CLI]
+      : ['--import', 'tsx', 'playwriter/src/cli.ts']
+    const { stdout, stderr } = await exec(process.execPath, [...entry, ...args], {
       cwd: root,
       timeout: 25_000,
       windowsHide: true,
@@ -108,12 +109,13 @@ async function withSettings(
   const relayPort = packagedExtension ? 19987 : await reserveRelayPort()
   const directory = await mkdtemp(join(tmpdir(), 'pw-connection-settings-'))
   const dist = packagedExtension ?? join(directory, 'extension')
-  const logger = createFileLogger({ logFilePath: join(directory, 'relay.log') })
-  const cdpLogger = createCdpLogger({ logFilePath: join(directory, 'cdp.jsonl') })
+  // Remote close events can arrive after this disposable profile is removed.
+  // These checks assert browser and CLI behavior without recording CDP payloads.
+  const logger = { log() {}, error() {} }
   let relay: Awaited<ReturnType<typeof startPlayWriterCDPRelayServer>> | undefined
   let browser: BrowserContext | undefined
   const startRelay = async () => {
-    relay = await startPlayWriterCDPRelayServer({ port: relayPort, stateDirectory: directory, logger, cdpLogger })
+    relay = await startPlayWriterCDPRelayServer({ port: relayPort, stateDirectory: directory, logger })
   }
   const launch = async () => {
     browser = await chromium.launchPersistentContext(join(directory, 'profile'), {
@@ -163,7 +165,6 @@ async function withSettings(
   } finally {
     await browser?.close()
     relay?.close()
-    await Promise.all([logger.flush(), cdpLogger.flush()])
     await rm(directory, { recursive: true, force: true, maxRetries: 5 })
   }
 }
@@ -595,6 +596,47 @@ test('Stop cancels a legacy share waiting for Local tab cleanup', async () => {
   }
 }, 60_000)
 
+test('Disconnect cancels settings Connect before Local cleanup releases the next grant', async () => {
+  const fixture = await createSimpleServer({ routes: { '/': '<title>Cancel pending share</title>' } })
+  const edge = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  let connections = 0
+  edge.on('connection', () => {
+    connections++
+  })
+  try {
+    await once(edge, 'listening')
+    const address = edge.address()
+    if (!address || typeof address === 'string') throw new Error('Missing hosted fixture')
+    await withSettings(
+      async ({ browser, serviceWorker, settings, status, route, connect, disconnect }) => {
+        const page = await browser.newPage()
+        await page.goto(fixture.baseUrl)
+        await connect.click()
+        await status.getByText('1 attached tab', { exact: true }).waitFor()
+        const gate = await holdDebuggerDetach(serviceWorker)
+        try {
+          await route('playwriter.dev').check()
+          await connect.click()
+          await settings.getByRole('dialog').getByRole('button', { name: 'Share browser' }).click()
+          await expect.poll(() => gate.evaluate(({ started }) => started())).toBe(true)
+          await disconnect.click()
+          await status.getByText('Disconnecting from', { exact: false }).waitFor()
+        } finally {
+          await gate.evaluate(({ release }) => release())
+          await gate.dispose()
+        }
+        await status.getByText('Disconnected', { exact: true }).waitFor()
+        expect(connections).toBe(0)
+      },
+      { initializeProfile: (worker) => redirectHostedTransport(worker, `ws://127.0.0.1:${address.port}`) },
+    )
+  } finally {
+    for (const socket of edge.clients) socket.terminate()
+    await new Promise<void>((resolve) => edge.close(() => resolve()))
+    await fixture.close()
+  }
+}, 60_000)
+
 test('Public Tailcat requires consent and a build without Tailcat fails disconnected', async () => {
   await withSettings(async ({ settings, status, route, connect, cli }) => {
     await connect.click()
@@ -717,18 +759,33 @@ test.runIf(process.env.PLAYWRITER_TAILCAT_DELIVERY === '1')(
       PLAYWRITER_TAILCAT_REGISTRY: join(directory, 'registry'),
       PLAYWRITER_STATE_DIRECTORY: join(directory, 'state'),
     }
-    const readySchema = z.object({ host: z.string(), session: z.string(), extensionId: z.string() })
+    const relayTokens = new Map<string, string>()
+    const readySchema = z.object({
+      connection: z.string().regex(/^[a-f0-9]{32}$/),
+      host: z.string(),
+      session: z.string(),
+      extensionId: z.string(),
+    })
     const supervisors: Array<{ stop(): void; exited: Promise<number | null> }> = []
     let sequence = 0
     const dial = async (descriptor: string) => {
       const file = join(directory, `connection-${++sequence}.json`)
       await writeFile(file, descriptor, { mode: 0o600 })
-      const child = spawn(process.execPath, [join(controller, 'tailcat-bin.js'), 'connect', '--descriptor', file], {
-        cwd: controller,
-        env,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      })
+      const expectedMap = 'https://controlplane.tailscale.com/derpmap/default'
+      const assertion =
+        descriptorConfiguration(JSON.parse(descriptor)).derpMapURL === expectedMap
+          ? ['--derp-map-url', expectedMap]
+          : []
+      const child = spawn(
+        process.execPath,
+        [join(controller, 'tailcat-bin.js'), 'connect', '--descriptor', file, ...assertion],
+        {
+          cwd: controller,
+          env,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      )
       child.stderr.resume()
       const exited = new Promise<number | null>((resolve) => {
         child.once('error', () => resolve(null))
@@ -745,7 +802,18 @@ test.runIf(process.env.PLAYWRITER_TAILCAT_DELIVERY === '1')(
       if (line === undefined) return { kind: 'failed' as const, code: await exited }
       try {
         const value: unknown = JSON.parse(line)
-        return { kind: 'ready' as const, ...readySchema.parse(value) }
+        const ready = readySchema.parse(value)
+        const control = JSON.parse(
+          await readFile(join(env.PLAYWRITER_TAILCAT_REGISTRY, ready.connection + '.json'), 'utf8'),
+        )
+        relayTokens.set(
+          ready.host,
+          z
+            .string()
+            .regex(/^[0-9a-f]{64}$/)
+            .parse(control.relayToken),
+        )
+        return { kind: 'ready' as const, ...ready }
       } catch {
         throw new Error('Packaged controller returned invalid readiness')
       }
@@ -755,7 +823,13 @@ test.runIf(process.env.PLAYWRITER_TAILCAT_DELIVERY === '1')(
         const { stdout } = await exec(
           process.execPath,
           [join(controller, 'bin.js'), '--host', host, '-s', session, '--timeout', '30000', '-e', code],
-          { cwd: controller, env, windowsHide: true, timeout: 40_000, maxBuffer: 8192 },
+          {
+            cwd: controller,
+            env: { ...env, PLAYWRITER_TOKEN: relayTokens.get(host) },
+            windowsHide: true,
+            timeout: 40_000,
+            maxBuffer: 8192,
+          },
         )
         return stdout.trim().split(/\r?\n/).at(-1)
       } catch {
@@ -799,7 +873,11 @@ test.runIf(process.env.PLAYWRITER_TAILCAT_DELIVERY === '1')(
               .getByRole('dialog', { name: `Share browser through ${name}` })
               .getByRole('button', { name: 'Share browser' })
               .click()
-            await status.getByText(`Connected to ${name}`, { exact: true }).waitFor({ timeout: 65_000 })
+            await status
+              .getByText(name === 'playwriter.dev' ? `Connected to ${name}` : `${name}: Ready for a controller`, {
+                exact: true,
+              })
+              .waitFor({ timeout: 65_000 })
           }
           const parseDescriptor = (text: string) => {
             try {
@@ -852,7 +930,10 @@ test.runIf(process.env.PLAYWRITER_TAILCAT_DELIVERY === '1')(
 
           const observer = await fetch(`${publicClient.host}/cli/session/new`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: 'Bearer ' + relayTokens.get(publicClient.host),
+            },
             body: JSON.stringify({ extensionId: publicClient.extensionId, tabGroup: 'observer' }),
             signal: AbortSignal.timeout(15_000),
           })
@@ -919,7 +1000,7 @@ test.runIf(process.env.PLAYWRITER_TAILCAT_DELIVERY === '1')(
           const updatedRow = manager.getByRole('listitem').filter({ hasText: 'Updated fixture' })
           await updatedRow.waitFor()
           await expect.poll(() => choice.locator('option:checked').textContent()).toBe('Updated fixture')
-          await status.getByText('Connected to Custom fixture', { exact: true }).waitFor()
+          await status.getByText('Custom fixture: Controller connected', { exact: true }).waitFor()
           expect((await copyDescriptor(settings, customMap)) === custom).toBe(true)
           expect(await runPackaged(customClient.host, customClient.session, titles)).toBe(showTitle)
           await connect.click()
@@ -952,7 +1033,7 @@ test.runIf(process.env.PLAYWRITER_TAILCAT_DELIVERY === '1')(
           await updatedRow.waitFor({ state: 'detached' })
           await manager.close()
           await expect.poll(() => choice.locator('option:checked').textContent()).toBe('Public Tailcat')
-          await status.getByText('Connected to Updated fixture', { exact: true }).waitFor()
+          await status.getByText('Updated fixture: Controller connected', { exact: true }).waitFor()
           expect((await copyDescriptor(settings, customMap)) === updated).toBe(true)
           expect(await runPackaged(updatedClient.host, updatedClient.session, titles)).toBe(showTitle)
           await confirm('Public Tailcat')
@@ -1005,7 +1086,7 @@ test.runIf(process.env.PLAYWRITER_TAILCAT_DELIVERY === '1')(
           // Leave the transport idle without a debugger or a settings page past the MV3 idle timeout.
           await delay(33_000)
           const reopened = await openSettings(browser)
-          await reopened.status.getByText('Connected to Public Tailcat', { exact: true }).waitFor()
+          await reopened.status.getByText('Public Tailcat: Ready for a controller', { exact: true }).waitFor()
           const last = await copyDescriptor(reopened.settings)
           const empty = await activeController(last)
           expect(await runPackaged(empty.host, empty.session, 'console.log(context.pages().length)')).toBe('[log] 0')
@@ -1545,3 +1626,42 @@ test.each([
   },
   120_000,
 )
+
+
+test('two pages selecting a different route at the same revision have a single winner', async () => {
+  await withSettings(async ({ settings, browser }) => {
+    const second = (await openSettings(browser)).settings
+    const revision = await settings.evaluate(
+      async () =>
+        (
+          await chrome.runtime.sendMessage({
+            action: 'connectionSettings',
+            request: { kind: 'status' },
+          })
+        ).preferences.revision,
+    )
+    const select = (page: typeof settings, route: 'tailcat' | 'hosted') =>
+      page.evaluate(
+        ({ revision, route }) =>
+          chrome.runtime.sendMessage({
+            action: 'connectionSettings',
+            request: {
+              kind: 'select',
+              route,
+              expectedRevision: revision,
+            },
+          }),
+        { revision, route },
+      )
+    const results = await Promise.all([select(settings, 'hosted'), select(second, 'tailcat')])
+    const winners = results.filter((result) => result.kind === 'status')
+    expect(winners).toHaveLength(1)
+    expect(
+      results.filter((result) => result.kind === 'error' && result.message.includes('CONFIG_CONFLICT')),
+    ).toHaveLength(1)
+    const current = await settings.evaluate(() =>
+      chrome.runtime.sendMessage({ action: 'connectionSettings', request: { kind: 'status' } }),
+    )
+    expect(current.preferences).toEqual(winners[0].preferences)
+  })
+})

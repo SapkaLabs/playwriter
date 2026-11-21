@@ -1,17 +1,16 @@
-# Windows Edge public DERP developer PoC
+# Build and use the Tailcat controller
 
-For configurable profiles and v2 descriptors, use [the Stage 1 guide](configurable-derp.md).
-Build commands below still apply; the historical output directory name remains.
+Use [the configurable DERP guide](configurable-derp.md) for profiles and v2 descriptors.
+The output directory is still named `public-derp`.
 
-Status: same-machine developer PoC acceptance demonstrated on artifact source
-`e8bcc731fc66d102f9e20bab9076fbfe45523f47`, extension 0.0.179. Read
-[the final results and retained failure](public-derp-acceptance.md) and
-[the approved native launcher decision](public-derp-preface-blocker.md).
-This is a developer bundle, not a store or public package release.
+The [original same-machine acceptance run](public-derp-acceptance.md) used
+extension 0.0.179 at `e8bcc731fc66d102f9e20bab9076fbfe45523f47`.
+The [native launcher decision](public-derp-preface-blocker.md) records how that
+run resolved the connection failure. The commands below build the current developer bundle.
 
 ## Build
 
-Use this repository on `feat/public-derp-poc`, Node 20 or newer, pnpm, Git for
+Use the fork checkout, Node 20 or newer, pnpm, Git for
 Windows (including Bash), Bun and Go **1.27.2**. Node 24.12.0 and locally
 provisioned Bun 1.3.11 were used here. Builds fetch the unchanged pinned Tailcat
 source into an owned cache; users of the resulting bundles need no Tailcat
@@ -31,14 +30,14 @@ Replace the two tool paths with your installed executables. Output:
 - `dist/public-derp/delivery.json`: SHA-256 file inventory, Node requirement,
   source revision/dirty flag and test-build flag.
 
-Use `--testing` only for fault-validation bundles. Test controls are compiled
+The build prints the SHA-256 of delivery.json. Send this digest to the recipient through an authenticated channel separate from the bundle. On the receiving machine, run the verifier from a trusted checkout. Use `--testing` for the separate `dist/public-derp-testing` artifact. Test controls are compiled
 out of ordinary developer output. Set `PLAYWRITER_TAILCAT_ASSETS` to an existing
 asset directory when building to verify and reuse it. Hash verification of pinned assets:
 
 ```powershell
 node scripts/build-tailcat.mjs --verify --out dist/tailcat
 node --test scripts/tailcat-assets.test.mjs
-node scripts/verify-tailcat-bundle.mjs
+node scripts/verify-tailcat-bundle.mjs --sha256 <trusted-delivery-manifest-digest>
 ```
 
 ## Share and connect
@@ -57,13 +56,13 @@ node scripts/verify-tailcat-bundle.mjs
 & .\dist\public-derp\controller\playwriter-tailcat.cmd connect --descriptor C:\private\share.json --listen 127.0.0.1:0
 ```
 
-5. Use the printed host and session in another window. For example:
+5. Use the printed connection ID in another window. For example:
 
 ```powershell
-& .\dist\public-derp\controller\playwriter.cmd --host http://127.0.0.1:<printed-port> -s <printed-session> --timeout 30000 -e 'console.log(await context.pages()[0].title())'
+& .\dist\public-derp\controller\playwriter-tailcat.cmd execute --connection <printed-connection-id> -e 'console.log(await context.pages()[0].title())'
 ```
 
-Keep both explicit arguments on every operation. The foreground output includes
+The controller reads its per-run credential from the private connection registry. The foreground output includes
 the local connection ID and owned process IDs. Connected requires a real browser
 handshake. A browser-wide connection can have zero eligible tabs and stays active
 as tabs open and close. Startup failure submits no CLI operation.
@@ -92,12 +91,12 @@ exit. Avoid global port-kill commands or clearing shared caches.
 
 ## Reproduce automated gates
 
-Fault tests use `extension/dist-tailcat`, an extension build with
-`PLAYWRITER_TAILCAT_ASSETS`, `PLAYWRITER_PORT=19987`,
-`PLAYWRITER_OPEN_WELCOME_PAGE=0`, `PLAYWRITER_EXTENSION_DIST=dist-tailcat` and
-`TESTING=1`. Port 19987 must be free; tests reject local extension upgrades there.
+Fault tests use a separate bundle with test controls. Build it from the repository root and point the fixtures at its packaged extension and launcher.
+The fixtures use spare relay port 19987.
 
 ```powershell
+pnpm tailcat:build --testing --go <path-to-go>
+$env:PLAYWRITER_TAILCAT_TEST_BUNDLE = (Resolve-Path dist/public-derp-testing).Path
 $env:PLAYWRITER_TAILCAT_TESTS = '1'
 pnpm --filter playwriter exec vitest run src/tailcat-tunnel/edge.test.ts
 pnpm --filter playwriter exec vitest run src/tailcat-tunnel/lifecycle.test.ts
@@ -139,8 +138,8 @@ the dedicated worker, including a pending listener startup and its key material.
 The offscreen document itself also serves clipboard/audio functions and stays
 separate from that worker's lifetime. Runtime/port loss requires a fresh Start.
 
-The controller packages the unchanged pinned CLI for address parsing and a
-Playwriter-owned `tailcat-launcher` built against that same library. The launcher
+The controller uses its packaged `tailcat-launcher` to parse the address from a private pipe.
+The launcher is built against the pinned Tailcat library. It
 uses a fresh in-memory node key, the descriptor-bound map, and port 1; it reads no
 named keys. Its map cache is a read-only per-connection projection of the validated
 region; it cannot refetch, use stale data, or merge a default map.
@@ -149,3 +148,9 @@ stdout remains the binary protocol. Startup is bounded to 60 s and the preface
 timer begins at that notification with its unchanged 10 s limit. The controller
 also isolates Windows `LOCALAPPDATA`/`APPDATA` and XDG directories to the owned
 run. Test cleanup removes only that run; personal caches/configuration stay intact.
+
+## Record limits
+
+PWTC1 accepts records up to 16 MiB. Each endpoint limits transport-owned payload buffers and queued copies to 32 MiB. The sender serializes extension envelopes into bounded UTF-8 pages and reads WebSocket records as bytes. The receiver parses UTF-8 incrementally without allocating a second, decoded copy of the whole packet. An asynchronous command keeps its packet charge until dispatch settles. The quota covers bridge staging and queued writes on the same endpoint. The JavaScript parser's materialized values, browser IPC and OS buffers use additional memory. The benchmark reports sampled heap separately from transport reservations.
+
+Run `node scripts/tailcat-record-bench.mjs <baseline-extension> <candidate-extension>` with `PLAYWRITER_TEST_BROWSER` set to a compatible browser executable. The benchmark sends two 16 MiB records through the packaged framer and a Chrome runtime port. One contains text. The other contains a million empty arrays and padding. Each uses a disposable profile and reports elapsed time, messages, acknowledgments, peak transport reservations and sampled JavaScript heap on both sides. The receiver samples immediately before its final read and again at parsed dispatch.

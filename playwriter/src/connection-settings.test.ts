@@ -1071,6 +1071,11 @@ test('Local settings grant and revoke actual CLI access', async () => {
     await withSettings(async ({ browser, serviceWorker, settings, status, route, connect, disconnect, cli }) => {
       await status.getByText('Disconnected', { exact: true }).waitFor()
       expect(await route('Local').isChecked()).toBe(true)
+      await settings.bringToFront()
+      const settingsAttached = await serviceWorker.evaluate(
+        async () => (await globalThis.toggleExtensionForActiveTab()).isConnected,
+      )
+      expect(settingsAttached).toBe(false)
       expect((await cli('session', 'new')).ok).toBe(false)
 
       await connect.click()

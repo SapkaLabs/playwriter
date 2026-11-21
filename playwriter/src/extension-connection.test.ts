@@ -1399,3 +1399,135 @@ describe('Extension connect during relay handshake', () => {
     `)
   }, 60000)
 })
+
+describe('Extension toolbar icons', () => {
+  const PORT = 19980
+  let testCtx: TestContext | null = null
+
+  beforeAll(async () => {
+    testCtx = await setupTestContext({ port: PORT, tempDirPrefix: 'pw-icons-test-' })
+  }, 600000)
+
+  afterAll(async () => {
+    await cleanupTestContext(testCtx, null)
+    testCtx = null
+  })
+
+  // Regression: every title change in any tab re-sent the icon of every open tab.
+  // 20 tabs updating their title each second kept Chrome at ~1.5 cores. https://github.com/remorses/playwriter/pull/142
+  it('sends icons only for tabs whose icon changed', async () => {
+    const browserContext = testCtx!.browserContext
+    const serviceWorker = await getExtensionServiceWorker(browserContext)
+    const pages = await Promise.all(Array.from({ length: 4 }, () => browserContext.newPage()))
+    for (const [i, page] of pages.entries()) {
+      await page.goto(`data:text/html,<title>icon-tab-${i}</title>`)
+    }
+    await pages[3].goto('chrome://version')
+    await pages[0].bringToFront()
+    await expect
+      .poll(() => serviceWorker.evaluate(async () => (await chrome.tabs.query({ status: 'loading' })).length))
+      .toBe(0)
+
+    await serviceWorker.evaluate(() => {
+      const calls = { setIcon: 0 }
+      const setIcon = chrome.action.setIcon.bind(chrome.action)
+      chrome.action.setIcon = ((details: chrome.action.TabIconDetails) => {
+        calls.setIcon++
+        return setIcon(details)
+      }) as typeof chrome.action.setIcon
+      Object.assign(globalThis, { iconCalls: calls, restoreSetIcon: () => (chrome.action.setIcon = setIcon) })
+    })
+    const takeSetIconCalls = () => {
+      return serviceWorker.evaluate(() => {
+        const calls = (globalThis as any).iconCalls as { setIcon: number }
+        const count = calls.setIcon
+        calls.setIcon = 0
+        return count
+      })
+    }
+    const getActionTitle = (tabTitle: string) => {
+      return serviceWorker.evaluate(async (tabTitle) => {
+        const [tab] = await chrome.tabs.query({ title: tabTitle })
+        return tab ? chrome.action.getTitle({ tabId: tab.id }) : null
+      }, tabTitle)
+    }
+
+    const readIcons = () => {
+      return serviceWorker.evaluate(async () => {
+        const tabs = await chrome.tabs.query({})
+        const ours = tabs.filter((tab) => tab.title?.startsWith('icon-tab-') || tab.url === 'chrome://version/')
+        const rows = await Promise.all(
+          ours.map(async (tab) => {
+            const name = tab.url === 'chrome://version/' ? 'chrome://version' : tab.title
+            const title = await chrome.action.getTitle({ tabId: tab.id })
+            const badge = await chrome.action.getBadgeText({ tabId: tab.id })
+            return `${name}: ${title} [${badge}]`
+          }),
+        )
+        return rows.join('\n')
+      })
+    }
+
+    await serviceWorker.evaluate(async () => {
+      await globalThis.toggleExtensionForActiveTab()
+    })
+    await expect.poll(() => getActionTitle('icon-tab-0')).toBe('Connected - Click to disconnect')
+    // Only the connected tab (connecting, connected) and the default icon (count badge)
+    expect(await takeSetIconCalls()).toMatchInlineSnapshot(`3`)
+    // The connecting badge "..." is cleared, so the connected tab shows the default count badge
+    expect(await readIcons()).toMatchInlineSnapshot(`
+      "icon-tab-0: Connected - Click to disconnect [1]
+      icon-tab-1: Click to attach debugger [1]
+      icon-tab-2: Click to attach debugger [1]
+      chrome://version: Cannot attach to this page [1]"
+    `)
+
+    // Listeners run in registration order, so the extension handled every change once ours sees the last one
+    const titleChanges = 10
+    await serviceWorker.evaluate((last) => {
+      const lastTitleSeen = new Promise<void>((resolve) => {
+        chrome.tabs.onUpdated.addListener(function onTitle(_tabId, changeInfo) {
+          if (changeInfo.title !== last) return
+          chrome.tabs.onUpdated.removeListener(onTitle)
+          resolve()
+        })
+      })
+      Object.assign(globalThis, { lastTitleSeen })
+    }, `icon-tab-2 ${titleChanges}`)
+    await pages[2].evaluate(async (count) => {
+      for (let i = 1; i <= count; i++) {
+        document.title = `icon-tab-2 ${i}`
+        await new Promise((r) => setTimeout(r, 20))
+      }
+    }, titleChanges)
+    await serviceWorker.evaluate(() => (globalThis as any).lastTitleSeen)
+    expect(await takeSetIconCalls()).toBe(0)
+
+    // Chrome clears per-tab icons on a new document: the connected tab gets its icon back
+    await pages[0].goto('data:text/html,<title>icon-tab-0 reloaded</title>')
+    await expect.poll(() => getActionTitle('icon-tab-0 reloaded')).toBe('Connected - Click to disconnect')
+    expect(await readIcons()).toMatchInlineSnapshot(`
+      "icon-tab-0 reloaded: Connected - Click to disconnect [1]
+      icon-tab-1: Click to attach debugger [1]
+      icon-tab-2 10: Click to attach debugger [1]
+      chrome://version: Cannot attach to this page [1]"
+    `)
+
+    // Disconnecting resets the tab to idle and every tab falls back to the empty default badge
+    await serviceWorker.evaluate(async () => {
+      await globalThis.toggleExtensionForActiveTab()
+    })
+    await expect.poll(() => getActionTitle('icon-tab-0 reloaded')).toBe('Click to attach debugger')
+    expect(await readIcons()).toMatchInlineSnapshot(`
+      "icon-tab-0 reloaded: Click to attach debugger []
+      icon-tab-1: Click to attach debugger []
+      icon-tab-2 10: Click to attach debugger []
+      chrome://version: Cannot attach to this page []"
+    `)
+    await serviceWorker.evaluate(() => (globalThis as any).restoreSetIcon())
+
+    for (const page of pages) {
+      await page.close()
+    }
+  }, 60000)
+})

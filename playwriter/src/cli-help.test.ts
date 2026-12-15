@@ -1,7 +1,8 @@
 // Verifies CLI subprocess behavior and error output.
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { promisify } from 'node:util'
 import { describe, expect, test } from 'vitest'
 import { createRequire } from 'node:module'
@@ -19,6 +20,32 @@ async function runCli(args: string[]): Promise<{ stdout: string; stderr: string 
 }
 
 describe('playwriter cli help', () => {
+  test('MCP exits cleanly when the client closes stdin after a ping', async () => {
+    const port = 19995
+    const { startPlayWriterCDPRelayServer } = await import('./cdp-relay.js')
+    const server = await startPlayWriterCDPRelayServer({ port })
+    try {
+      const child = spawn(process.execPath, [viteNodeBinary, 'src/cli.ts', '--host', `http://127.0.0.1:${port}`], {
+        cwd: playwriterDir,
+        windowsHide: true,
+        timeout: 15_000,
+      })
+      const closed = once(child, 'close')
+      let stdout = ''
+      let stderr = ''
+      child.stderr.on('data', (chunk) => (stderr += chunk))
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk
+        if (stdout.includes('\n')) child.stdin.end()
+      })
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) + '\n')
+      expect(await closed, stderr).toEqual([0, null])
+      expect(JSON.parse(stdout)).toMatchObject({ id: 1, result: {} })
+    } finally {
+      server.close()
+    }
+  }, 30_000)
+
   test('renders root help without crashing', async () => {
     const { stdout, stderr } = await runCli(['--help'])
 

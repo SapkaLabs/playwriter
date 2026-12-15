@@ -474,12 +474,13 @@ async function cleanupAndExit(): Promise<void> {
     return
   }
   exiting = true
-  const cleanup = (async () => {
-    await Promise.allSettled([...pendingCreations])
-    await Promise.allSettled([...createdSessionIds].map((sessionId) => deleteSession({ relay, sessionId })))
-  })()
-  await Promise.race([cleanup, new Promise((resolve) => setTimeout(resolve, CLEANUP_TIMEOUT_MS))])
-  process.exit(0)
+  // Forcing exit from stdin's end handler can abort libuv on Windows while the pipe
+  // is closing. Let Node drain normally, keeping a deadline for stalled cleanup.
+  const deadline = setTimeout(() => process.exit(0), CLEANUP_TIMEOUT_MS)
+  process.stdin.pause()
+  await Promise.allSettled([...pendingCreations])
+  await Promise.allSettled([...createdSessionIds].map((sessionId) => deleteSession({ relay, sessionId })))
+  deadline.unref()
 }
 
 export async function startMcp(options: { host?: string; token?: string } = {}) {

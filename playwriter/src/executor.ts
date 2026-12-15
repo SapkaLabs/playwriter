@@ -21,7 +21,7 @@ import { isRemoteExtensionKey } from './relay-state.js'
 import { REMOTE_EXTENSION_NOT_CONNECTED_ERROR } from './remote-control.js'
 import { EXTENSION_NOT_CONNECTED_ERROR, getExtensionOutdatedWarning } from './relay-client.js'
 import { waitForPageLoad, WaitForPageLoadOptions, WaitForPageLoadResult } from './wait-for-page-load.js'
-import { ICDPSession, getCDPSessionForPage } from './cdp-session.js'
+import { ICDPSession, getCDPSessionForPage, releasePage } from './cdp-session.js'
 import type { Protocol } from './cdp-types.js'
 import { Debugger } from './debugger.js'
 import { Editor } from './editor.js'
@@ -302,6 +302,8 @@ function isDisconnectionError(error: Error): boolean {
 }
 
 const MAX_LOGS_PER_PAGE = 5000
+// Sum of page.waitForTimeout() in one execute call above which we suggest real waits
+const FIXED_WAIT_WARNING_MS = 3000
 
 const ALLOWED_MODULES = new Set([
   'path',
@@ -359,8 +361,14 @@ export interface ExecuteResult {
 
 interface OutputEvent {
   id: number
-  type: 'warning' | 'page-error'
+  type: 'warning' | 'page-error' | 'hint'
   message: string
+}
+
+const OUTPUT_EVENT_LABELS: Record<OutputEvent['type'], string> = {
+  warning: 'WARNING',
+  'page-error': 'PAGE ERROR',
+  hint: 'HINT',
 }
 
 interface OutputScope {
@@ -637,6 +645,8 @@ export class PlaywrightExecutor {
   private pagesWithListeners = new WeakSet<Page>()
   /** Pages whose main frame navigated during the running execute script; null outside of one. */
   private navigatedPages: Set<Page> | null = null
+  /** Total page.waitForTimeout() ms in the running execute script. */
+  private fixedWaitMs = 0
   private suppressPageCloseWarnings = false
   private operationTail: Promise<void> = Promise.resolve()
   /** Queued or running operations. Used with lastActivityAt for idle cleanup. */
@@ -881,6 +891,10 @@ export class PlaywrightExecutor {
     this.enqueueOutputEvent({ type: 'warning', message })
   }
 
+  enqueueHint(message: string) {
+    this.enqueueOutputEvent({ type: 'hint', message })
+  }
+
   private enqueueOutputEvent(event: Omit<OutputEvent, 'id'>) {
     this.nextOutputEventId += 1
     this.outputEvents.push({ id: this.nextOutputEventId, ...event })
@@ -921,7 +935,7 @@ export class PlaywrightExecutor {
     }
 
     return `${relevantEvents
-      .map((event) => `[${event.type === 'warning' ? 'WARNING' : 'PAGE ERROR'}] ${event.message}`)
+      .map((event) => `[${OUTPUT_EVENT_LABELS[event.type]}] ${event.message}`)
       .join('\n')}\n`
   }
 
@@ -964,6 +978,12 @@ export class PlaywrightExecutor {
     }
     this.pagesWithListeners.add(page)
     this.setupPageCloseDetection(page)
+    // Per-page wrapper (not a prototype patch) so headless sessions sharing one connection count only their own waits.
+    const waitForTimeout = page.waitForTimeout.bind(page)
+    page.waitForTimeout = (timeout) => {
+      this.fixedWaitMs += timeout
+      return waitForTimeout(timeout)
+    }
     page.on('crash', () => {
       const keys = this.stateKeysForPage(page)
       if (keys.length === 0) {
@@ -2049,6 +2069,7 @@ export class PlaywrightExecutor {
           return waitForPageLoad(options)
         },
         getCDPSession,
+        releasePage,
         createDebugger,
         createEditor,
         getStylesForLocator: getStylesForLocatorFn,
@@ -2064,9 +2085,18 @@ export class PlaywrightExecutor {
           show: showGhostCursor,
           hide: hideGhostCursor,
         },
-        handoff: (options: HandoffOptions) => {
+        handoff: async (options: HandoffOptions) => {
           resolveSandboxPage({ helper: 'handoff', page: options?.page })
-          return handoff(options)
+          const { host = '127.0.0.1', port = 19988 } = this.cdpConfig
+          // a readable name for the chat link: Chrome, Firefox and macOS resolve *.localhost to loopback
+          const isLocal = ['127.0.0.1', 'localhost'].includes(host)
+          const relayUrl = isLocal ? `http://playwriter.localhost:${port}` : parseRelayHost(host, port).httpBaseUrl
+          const result = await handoff({ ...options, relayUrl })
+          this.enqueueHint(
+            `Playwriter card shown in the tab, focus unchanged. Send the user this link in chat: opening it brings the tab to the front and scrolls to the step. ${result.link}\n` +
+              'Then wait with waitForHandoff in a background execute, shell or subagent with a long --timeout, never in a call that blocks your turn. It ends when the user presses Done.',
+          )
+          return result
         },
         waitForHandoff: (options: WaitForHandoffOptions) => {
           resolveSandboxPage({ helper: 'waitForHandoff', page: options?.page })
@@ -2175,6 +2205,7 @@ export class PlaywrightExecutor {
 
       scriptStartedAt = Date.now()
       this.navigatedPages = new Set()
+      this.fixedWaitMs = 0
       const result = await (async () => {
         let timer: ReturnType<typeof setTimeout> | undefined
         let onCallerAbort: (() => void) | undefined
@@ -2233,6 +2264,13 @@ export class PlaywrightExecutor {
         }
       }
 
+      if (this.fixedWaitMs > FIXED_WAIT_WARNING_MS) {
+        this.enqueueWarning(
+          `waitForTimeout() calls add up to ${(this.fixedWaitMs / 1000).toFixed(1)}s in this call. Wait for the content instead: ` +
+            'page.waitForFunction(() => /€\\s?\\d/.test(document.body.innerText)), locator.waitFor(), ' +
+            'or Promise.all([page.waitForResponse(...), button.click()]).',
+        )
+      }
       await this.reportBotChallenges({ pages: this.navigatedPages, deadline: challengeDeadline(), signal })
 
       const responseText = boundExecuteOutput({

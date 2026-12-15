@@ -15,7 +15,12 @@ import { createStore } from 'zustand/vanilla'
 import type { ExtensionState, ConnectionState, TabState, TabInfo } from './types'
 import { initPlaywriterToolbar } from './toolbar/toolbar'
 import type { CDPEvent, Protocol } from 'playwriter/src/cdp-types'
-import type { CloseTabsForKeyResult, ExtensionCommandMessage, ExtensionResponseMessage } from 'playwriter/src/protocol'
+import type {
+  CloseTabsForKeyResult,
+  ExtensionCommandMessage,
+  ExtensionResponseMessage,
+  ReleaseTabResult,
+} from 'playwriter/src/protocol'
 import {
   DEFAULT_TAB_GROUP_TITLE,
   EXTENSION_INVENTORY_FAILED_CLOSE,
@@ -442,6 +447,7 @@ function markAllTabsConnecting(tabs: Map<number, TabInfo>): Map<number, TabInfo>
 // A Local grant survives worker suspension. The pending choice survives browser restarts separately.
 const LOCAL_ACCESS_KEY = 'playwriterLocalAccess'
 const BROWSER_ACCESS_KEY = 'playwriterBrowserLocalAccess'
+const RELEASED_TABS_KEY = 'playwriterReleasedLocalTabs'
 const OWNED_TAB_GROUPS_KEY = 'playwriterOwnedTabGroups'
 const LOCAL_ACCESS_STOPPED = 'Local access was disconnected.'
 
@@ -453,6 +459,13 @@ type BrowserEnrollment<R extends Route = Route> = {
   unavailable: Set<number>
 }
 let browserEnrollment: BrowserEnrollment | undefined
+// A Local grant survives service worker suspension, so its release exceptions must too.
+const releasedLocalTabs = new Set<number>()
+function saveReleasedTabs(): void {
+  void chrome.storage.session.set({ [RELEASED_TABS_KEY]: [...releasedLocalTabs] }).catch((error) => {
+    logger.debug('Could not save released tabs:', error)
+  })
+}
 function isRemoteEnrollment(enrollment: BrowserEnrollment | undefined): enrollment is BrowserEnrollment<RemoteRoute> {
   return enrollment !== undefined && enrollment.route !== 'local'
 }
@@ -514,14 +527,19 @@ class ConnectionManager {
   private currentAttemptId = 0
   private legacyAccess = false
   readonly accessReady = chrome.storage.session
-    .get([LOCAL_ACCESS_KEY, BROWSER_ACCESS_KEY, OWNED_TAB_GROUPS_KEY])
+    .get([LOCAL_ACCESS_KEY, BROWSER_ACCESS_KEY, OWNED_TAB_GROUPS_KEY, RELEASED_TABS_KEY])
     .then((stored) => {
       const allowed: unknown = stored[LOCAL_ACCESS_KEY]
       this.legacyAccess =
         typeof allowed === 'boolean' ? allowed : __PLAYWRITER_AUTO_CONNECT_LOCAL__ || import.meta.env.TESTING
       restoreOwnedTabGroups(stored[OWNED_TAB_GROUPS_KEY])
-      if (stored[BROWSER_ACCESS_KEY] === true)
+      if (stored[BROWSER_ACCESS_KEY] === true) {
         browserEnrollment = { route: 'local', tabs: new Map(), unavailable: new Set() }
+        const released = stored[RELEASED_TABS_KEY]
+        if (Array.isArray(released)) {
+          for (const id of released) if (Number.isInteger(id)) releasedLocalTabs.add(id)
+        }
+      }
     })
     .catch((error) => logger.debug('Could not restore Local access:', error))
   private transition: 'connecting' | 'disconnecting' | undefined
@@ -608,10 +626,13 @@ class ConnectionManager {
 
   private async revokeAccess(scope: 'browser' | 'tab' | 'all'): Promise<void> {
     const enrollment = browserEnrollment?.route === 'local' ? browserEnrollment : undefined
-    if (scope !== 'tab' && enrollment) browserEnrollment = undefined
+    if (scope !== 'tab' && enrollment) {
+      browserEnrollment = undefined
+      releasedLocalTabs.clear()
+    }
     if (scope !== 'browser') this.legacyAccess = false
     const persisted = chrome.storage.session.set({
-      ...(scope !== 'tab' && { [BROWSER_ACCESS_KEY]: false }),
+      ...(scope !== 'tab' && { [BROWSER_ACCESS_KEY]: false, [RELEASED_TABS_KEY]: [] }),
       ...(scope !== 'browser' && { [LOCAL_ACCESS_KEY]: false }),
     })
     if (this.allowsLocalAccess) {
@@ -1270,6 +1291,37 @@ async function dispatchRelayMessage(message: any, sink: RelayMessageSink): Promi
       const closedTabs = results.filter((r) => r.status === 'fulfilled').length
       sink.send({ id: message.id, result: { success: true, closedTabs } satisfies CloseTabsForKeyResult })
     })
+  }
+
+  // Hand a tab back to the user (releasePage): detach like an icon click, keep the tab open.
+  // The relay already checked that the calling session may see the tab.
+  if (message.method === 'releaseTab') {
+    const targetId = (message.params as { targetId?: string } | undefined)?.targetId
+    const findTab = () => [...store.getState().tabs].find(([, info]) => targetId && info.targetId === targetId)
+    const pending = findTab()
+    // A reattach in flight would attach the tab again after the release, so let it settle first
+    if (pending) {
+      await tabReattaches.get(pending[0])
+    }
+    const entry = findTab()
+    if (!entry) {
+      sink.send({ id: message.id, error: `releaseTab: no attached tab with targetId ${targetId}` })
+      return
+    }
+    assertActive()
+    const [tabId] = entry
+    if (browserEnrollment?.route === 'local') {
+      releasedLocalTabs.add(tabId)
+      saveReleasedTabs()
+      browserEnrollment.tabs.delete(tabId)
+      browserEnrollment.unavailable.delete(tabId)
+    }
+    if (ownedTabGroups.delete(tabId)) saveOwnedTabGroups()
+    // Reply before detaching: Playwright rejects pending commands of a session once it sees
+    // Target.detachedFromTarget, so the response must reach the relay first.
+    sink.send({ id: message.id, result: { success: true } satisfies ReleaseTabResult })
+    await disconnectTab(tabId)
+    return
   }
 
   // Update a session's tab group (rename and/or recolor): rewrite the stored
@@ -3587,7 +3639,7 @@ async function reconcileNow(tabId: number): Promise<void> {
     if (!canEnrollBrowserTabs(enrollment)) return
     const regular = !tab.incognito && !win.incognito && win.type === 'normal'
     const url = tab.url ?? (regular ? (await visibleTargetUrls()).get(tabId) : undefined)
-    if (!canEnrollBrowserTabs(enrollment)) return
+    if (!canEnrollBrowserTabs(enrollment) || releasedLocalTabs.has(tabId)) return
     enrollment.unavailable.delete(tabId)
     if (regular && !url) enrollment.unavailable.add(tabId)
     const currentTabs = store.getState().tabs
@@ -3854,6 +3906,7 @@ function updateIconsForStoreChange({ state, prevState }: { state: ExtensionState
 }
 
 async function onTabRemoved(tabId: number): Promise<void> {
+  if (releasedLocalTabs.delete(tabId)) saveReleasedTabs()
   browserEnrollment?.unavailable.delete(tabId)
   popupSourceTabMap.delete(tabId)
   browserEnrollment?.tabs.delete(tabId)
@@ -3962,6 +4015,7 @@ async function onActionClicked(tab: chrome.tabs.Tab): Promise<void> {
   if (tabInfo?.state === 'connected') {
     await disconnectTab(tab.id)
   } else if (await connectionManager.allowFromTab()) {
+    if (releasedLocalTabs.delete(tab.id)) saveReleasedTabs()
     browserEnrollment?.tabs.delete(tab.id)
     await connectTab(tab.id)
   }
@@ -4473,6 +4527,7 @@ chrome.tabs.onCreated.addListener((tab) => {
 })
 chrome.tabs.onAttached.addListener((tabId) => void reconcileBrowserTab(tabId))
 chrome.tabs.onReplaced.addListener((tabId, removedTabId) => {
+  if (releasedLocalTabs.has(removedTabId)) releasedLocalTabs.add(tabId)
   const group = store.getState().tabs.get(removedTabId) ?? ownedTabGroups.get(removedTabId)
   if (group) rememberTabGroup(tabId, group)
   void onTabRemoved(removedTabId)

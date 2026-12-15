@@ -11,7 +11,7 @@
     <br/>
 </div>
 
-https://github.com/user-attachments/assets/72fe022b-63ce-41f3-a1ff-1107286f5c2b
+https://github.com/user-attachments/assets/e98baac2-66de-413b-afa7-91f967aff1ec
 
 Other browser MCPs spawn a fresh Chrome — no logins, no extensions, instantly flagged by bot detectors, double the memory. Playwriter connects to **your running browser** instead. One Chrome extension, full Playwright API, everything you're already logged into.
 
@@ -114,7 +114,7 @@ await using page = await connection.browser.contexts()[0].newPage()
 await page.goto('https://example.com')
 ```
 
-`tabGroupColor` is typed as Chrome's tab group colors. `await using` calls `close()` at scope end: it disconnects CDP and deletes the session. It does **not** close tabs: close every tab your script opens with `await using page` or `page.close()`. Pass `closeTabsOnEnd: true` to make `close()` also close the tabs this connection opened (never other sessions' tabs). Without `await using`, call `await connection.close()` in `finally`.
+`tabGroupColor` is typed as Chrome's tab group colors. `await using` calls `close()` at scope end: it disconnects CDP and deletes the session. It does **not** close tabs: close every tab your script opens with `await using page` or `page.close()`. Pass `closeTabsOnEnd: true` to make `close()` also close the tabs this connection opened (never other sessions' tabs). Pass `sessionName` and `idleTimeoutMs` to let later processes reuse the session and its tabs; the relay closes them after that long with no connection. Without `await using`, call `await connection.close()` in `finally`.
 
 A tab you do not close stays open, so a later process can reuse it:
 

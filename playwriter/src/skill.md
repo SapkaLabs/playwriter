@@ -78,7 +78,7 @@ await using page = await connection.browser.contexts()[0].newPage()
 await page.goto('https://example.com')
 ```
 
-**Always** close the tabs your script opens (`await using page` or `page.close()`). A tab you leave open stays in Chrome, so a later process can reuse it via `context.pages()`. Match the tab by its **exact** url (`p.url() === 'https://example.com/app'`), never `startsWith`/`includes`: `context.pages()` also lists tabs other sessions opened for other work. `closeTabsOnEnd: true` makes `close()` also close every tab the session opened.
+**Always** close the tabs your script opens (`await using page` or `page.close()`). A tab you leave open stays in Chrome, so a later process can reuse it via `context.pages()`. Match the tab by its **exact** url (`p.url() === 'https://example.com/app'`), never `startsWith`/`includes`: `context.pages()` also lists tabs other sessions opened for other work. `closeTabsOnEnd: true` makes `close()` also close every tab the session opened. To leave a tab open for the user instead, call `releasePage({ page })` (exported by `playwriter`). CLIs that run one process per command and reuse one tab: pass `sessionName: 'shop', idleTimeoutMs: 60_000`. Each run reuses the same session, `close()` only disconnects, and the relay closes its tabs 60s after the last run.
 
 To share one tab between processes (for example many SDK scripts calling `fetch` inside a signed-in site), keep the holder list inside the tab (`window.__shared`, updated with one atomic `page.evaluate`), and let the last holder call `page.close()`. Full example: https://playwriter.dev/docs/sessions#sharing-one-tab-between-processes
 
@@ -159,7 +159,7 @@ Rules for remote-control sessions:
 
 ### Headless browser (no extension, no user browser)
 
-Launch a headless Chrome automatically. No extension setup, no user browser involvement. Useful when the user doesn't want their personal browser used, in CI/server environments, or for fully autonomous automation.
+Launch a headless Chrome automatically. No extension setup, no user browser involvement. Use it only when the user asks for headless, or in CI/server environments with no user browser. Never use headless on live production sites (x.com, Google, Reddit, LinkedIn, GitHub, shopping, banking and similar) unless the user asks: use the user's browser. Do not pick headless to avoid stealing focus: Playwriter does not steal focus in normal extension tabs by default, only a few operations do.
 
 ```bash
 # Install Chrome for Testing (first time only, if no Chrome is available)
@@ -391,7 +391,25 @@ start chrome.exe --profile-directory=Default
 Start-Process chrome.exe -ArgumentList '--profile-directory=Default'
 ```
 
-You can collaborate with the user - they can help with captchas, difficult elements, or reproducing bugs. For a step only they can do, hand them the tab with `handoff` (see utility functions).
+You can collaborate with the user - they can help with captchas, difficult elements, or reproducing bugs. For a step only they can do, hand them the tab with `handoff` (see next section).
+
+## handing off to the user
+
+For a step only the user can do (sign-in, 2FA code, captcha, phone approval), call `handoff`. It shows a Playwriter card in the tab without stealing focus and prints a `[HINT]` with a link. Always send the link in chat: opening it brings the tab to the front and scrolls to the step.
+
+```js
+const { link } = await handoff({ page: state.page, message: 'Sign in to Discord with your own account.' })
+await handoff({ page: state.page, message: 'Enter the 6-digit code.', target: state.page.locator('#otp') }) // rings the field
+```
+
+Then wait in a separate execute with a long `--timeout`. It returns when the user presses Done on the card; then check the page yourself. It holds the session; on timeout the card stays, so wait again. It throws if the user closes the card: then ask in chat.
+
+**Never wait in a blocking call.** Run `waitForHandoff` only in a background shell, background execute or subagent. First send the link to the user and end your turn (in Kimaki: start the background wait, run `kimaki sleep`, then write the message). Text written mid-turn may never reach the user, so they never know they must act.
+
+```js
+await waitForHandoff({ page: state.page }) // returns on Done
+await clearHandoff({ page: state.page }) // remove the card without waiting
+```
 
 ## context variables
 
@@ -483,9 +501,10 @@ Writing to any other path (e.g. `~/Downloads`, `~/Desktop`) throws `EPERM: opera
 ## rules
 
 - **Initialize state.page first**: see "working with pages". There is no default `page`. At the start of a task, assign `state.page` (a new tab, or the tab the user pointed to) and use `state.page` for all automation steps.
-- **Multiple calls**: use multiple execute calls for complex logic - helps understand intermediate state and isolate which action failed
+- **Multiple calls while exploring**: use multiple execute calls to learn a new page - helps understand intermediate state and isolate which action failed. Once a flow is known, run it in one call (see "batching")
 - **Never close**: never call `browser.close()` or `context.close()`. Only close pages you created or if user asks
-- **Hand off in the tab, not in chat**: for a sign-in, 2FA code, captcha or approval, call `handoff` and wait for the page to show it's done. Don't call `bringToFront()` otherwise unless the user asks, you can interact with background pages
+- **No bringToFront**: never call it unless the user asks, it steals focus and you can interact with background pages. For a sign-in, 2FA code, captcha or approval, call `handoff`, send its link in chat and wait for the page to show it's done
+- **Focus only during execute**: `document.hasFocus()`, `requestAnimationFrame` and rendering of background tabs work only while an execute runs. Wait for results in the same execute
 - **Click before keyboard input in extension mode.** Call `click()` on the target field immediately before `fill()` or `keyboard` methods. CDP sends keyboard input to the browser's OS-focused surface, so DOM focus and `bringToFront()` can still leave text in Chrome's omnibox.
 - **Check state after actions**: always verify page state after clicking/submitting (see next section)
 - **Verification pages**: when a navigation lands on a verification or block page, execute prints a `[WARNING]` and already waited for checks that clear by themselves. Never reload or retry in a loop; hand it to the user with `handoff`, or stop on a block.
@@ -494,7 +513,7 @@ Writing to any other path (e.g. `~/Downloads`, `~/Desktop`) throws `EPERM: opera
 - **Always print page logs after every action**: call `getLatestLogs({ page: state.page, sinceLastCall: true })` after every goto, click, or submit to catch console errors and warnings. Do not manually collect `page.on('console')` events; manual listeners miss logs emitted before the listener is attached. The first `sinceLastCall` call returns all buffered logs including startup and hydration errors. `getLatestLogs` needs `page`. `snapshot` needs `page`, or a `locator`/`frame` from your tab.
 - **CDP sessions**: use `getCDPSession({ page: state.page })` not `state.page.context().newCDPSession()` - NEVER use `newCDPSession()` method, it doesn't work through playwriter relay
 - **Wait for load**: use `state.page.waitForLoadState('domcontentloaded')` not `state.page.waitForEvent('load')` - waitForEvent times out if already loaded
-- **Minimize timeouts**: prefer proper waits (`waitForSelector`, `waitForPageLoad`) over `state.page.waitForTimeout()`. Short timeouts (1-2s) are acceptable for non-deterministic events like animations, tab opens, or async UI updates where no specific selector is available
+- **No fixed waits over 1s**: wait for the content you need. On unknown pages wait for text, not a selector: `await state.page.waitForFunction(() => /€\s?\d/.test(document.body.innerText))` or `await state.page.getByText(/€\s?\d/).first().waitFor()`. Around clicks that load data: `await Promise.all([state.page.waitForResponse((r) => r.url().includes('/cart')), button.click()])`. Execute prints a `[WARNING]` when `waitForTimeout()` calls add up to more than 3s
 - **Snapshot before screenshot**: always use `snapshot({ page: state.page })` first to understand page state (text-based, fast, cheap). Only use `screenshot` when you specifically need visual/spatial information. Never take a screenshot just to check if a page loaded or to read text content — snapshot gives you that instantly without burning image tokens
 - **Always use absolute file paths for Playwright artifact APIs**: for `page.screenshot({ path })`, `locator.screenshot({ path })`, `elementHandle.screenshot({ path })`, `page.pdf({ path })`, `download.saveAs(path)`, and `video.saveAs(path)`, always pass an absolute path. Relative paths are resolved by Playwright client internals, not the sandboxed `fs`, so they may use the relay server cwd instead of your session cwd.
 - **Use snapshot() for element discovery, inspect() for layout**: `snapshot({ page: state.page })` shows roles, text, and locators — use it to find elements and check visibility. `inspect()` shows bounding boxes, scroll state, and computed styles — use it when you need layout or scroll info. Do NOT write `page.evaluate()` calls to query class names, bounding boxes, or visibility flags. Reserve `page.evaluate()` for state mutations (e.g., `localStorage.clear()`, `el.scrollTop += 300`) or extracting non-DOM data (e.g., `window.__CONFIG__`)
@@ -546,6 +565,28 @@ console.log('Logs:', logs)
 ```
 
 Use `getLatestLogs({ page: state.page, sinceLastCall: true })` after every action, `getLatestLogs({ page: state.page, search })` for targeted debugging, `state.page.url()` for navigation, screenshots only for visual layout issues.
+
+### batching
+
+Observe → act → observe is for exploring. Each execute call costs a model turn, so once a flow is known (selectors found, steps work), do the whole flow in one call. For many sites, run them in parallel tabs:
+
+```js
+const urls = ['https://shop-a.com/p/1', 'https://shop-b.com/p/2']
+const results = await Promise.all(urls.map(async (url) => {
+  const page = await context.newPage()
+  try {
+    await page.goto(url, { waitUntil: 'domcontentloaded' })
+    const price = page.getByText(/€\s?\d/).first()
+    await price.waitFor()
+    return { url, price: await price.textContent() }
+  } catch (e) {
+    return { url, error: e.message }
+  } finally {
+    await page.close()
+  }
+}))
+console.log(results)
+```
 
 ## common mistakes to avoid
 
@@ -837,6 +878,12 @@ const data = await state.page.evaluate(async (url) => {
 }, 'https://example.com/protected/resource')
 ```
 
+**Fast data from the site's JSON** - instead of clicking through pages, `fetch` the site's own endpoints inside the page (same cookies and cart). Shopify: `/products/<handle>.js`, `/cart.js`, `POST /cart/add.js`. WooCommerce Store API: `/wp-json/wc/store/v1/products?search=...`, `/wp-json/wc/store/v1/cart`. For other sites, find their JSON calls with `page.on('response')`:
+
+```js
+const cart = await state.page.evaluate(async () => (await fetch('/cart.js')).json())
+```
+
 **Read and set cookies** - `context.cookies(url)`, `context.addCookies()` and `route.fetch()` work. Always pass a URL to `context.cookies()`: without one it returns every cookie in the user profile. `context.clearCookies()` throws, because it would delete cookies for every site.
 
 ```js
@@ -1061,6 +1108,12 @@ const cdp = await getCDPSession({ page: state.page })
 const metrics = await cdp.send('Page.getLayoutMetrics')
 ```
 
+**releasePage** - hand a local extension tab back to the user. It stays open but counts as closed for you. Browser-wide Local skips it until the user reattaches it or reconnects. Unavailable over Remote control and Tailcat.
+
+```js
+await releasePage({ page: state.page })
+```
+
 **getLocatorStringForElement** - get stable Playwright selector from an element:
 
 ```js
@@ -1188,24 +1241,6 @@ Put each action and its `wait()` in the **same execute call**, or the animation 
 ```js
 await ghostCursor.show({ page: state.page, style: 'screenstudio' }) // 'minimal' (default), 'dot', 'screenstudio'
 await ghostCursor.hide({ page: state.page }) // hide until next show() or hard navigation
-```
-
-**handoff / waitForHandoff** - hand the tab to the user for a step only they can do. The tab comes to the front with a Playwriter card showing your one-line ask, and `waitForHandoff` returns once the page shows the step is done:
-
-```js
-await handoff({ page: state.page, message: 'Sign in to Discord with your own account.' })
-// ring one element and put the card beside it
-await handoff({ page: state.page, message: 'Enter the 6-digit code.', target: state.page.locator('#otp') })
-// nothing on the page shows it's done: the card gets a Done button
-await handoff({ page: state.page, message: 'Approve the sign-in on your phone.', manual: true })
-```
-
-Wait in a separate execute with a long timeout, in the background if you can. It holds the session until it returns; on timeout the card stays, so wait again:
-
-```js
-await waitForHandoff({ page: state.page, until: /\/channels\/@me/ }) // URL RegExp, or a function run in the page
-await waitForHandoff({ page: state.page }) // manual handoff: waits for Done
-await clearHandoff({ page: state.page }) // remove the card without waiting
 ```
 
 **createDemoVideo** - for `clock: 'real'` recordings: speeds up idle sections (time between execute() calls) while keeping interactions at normal speed. Requires `ffmpeg`/`ffprobe`. Timestamps are tracked automatically during recording and returned by `state.video.stop()`. **Timeout**: can take 60–120+ seconds, always pass `--timeout 120000` or higher.

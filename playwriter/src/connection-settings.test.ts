@@ -332,6 +332,8 @@ test.each(hostedTransports)(
           const credential = remoteArg(await copyHostedCredential(settings))
           const owner = await session('owner', credential)
           const observer = await session('observer', credential)
+          const release = await owner('await releasePage({ page: context.pages()[0] })')
+          expect(release.stderr).toContain('releasePage() is not available over Remote control')
           expect(lastLine(await observer(titles))).toBe(fixtureTitles)
           await observer('state.arrivals = []; context.on("page", tab => state.arrivals.push(tab));')
           const owned = await owner(`
@@ -925,6 +927,14 @@ test.runIf(process.env.PLAYWRITER_TAILCAT_DELIVERY === '1')(
           await status.getByText('1 attached tab', { exact: true }).waitFor()
           const initialPublic = await copyDescriptor()
           const publicClient = await activeController(initialPublic)
+          // Tailcat rejects unknown wire methods. A local-only operation must leave the stream usable.
+          const release = await runPackaged(
+            publicClient.host,
+            publicClient.session,
+            `try { await releasePage({ page: context.pages()[0] }) }
+             catch (error) { console.log(error.message.includes('releasePage() is not available over Remote control')) }`,
+          )
+          expect(release).toBe('[log] true')
           expect(await runPackaged(publicClient.host, publicClient.session, titles)).toBe(showTitle)
           console.info('Settings route verified: Local → Public Tailcat')
 
@@ -1288,6 +1298,46 @@ test('Connect Local enrolls existing and future tabs in every regular window', a
     await fixture.close()
   }
 }, 120_000)
+
+test('Local browser access leaves a released tab alone until the next grant', async () => {
+  const fixture = await createSimpleServer({
+    routes: { '/first': '<title>Released</title>', '/next': '<title>After release</title>' },
+  })
+  try {
+    await withSettings(async ({ browser, status, connect, disconnect, cli }) => {
+      const tab = await browser.newPage()
+      await tab.goto(new URL('/first', fixture.baseUrl).href)
+      await connect.click()
+      await status.getByText('1 attached tab', { exact: true }).waitFor()
+      const created = await cli('session', 'new')
+      const id = /Session (\d+) created/.exec(created.stdout)?.[1]
+      if (!id) throw new Error('CLI could not start a Local session')
+      expect((await cli('-s', id, '-e', 'await releasePage({ page: context.pages()[0] })')).ok).toBe(true)
+      await tab.bringToFront()
+      await tab.goto(new URL('/next', fixture.baseUrl).href)
+      const other = await browser.newPage()
+      await other.goto(new URL('/first', fixture.baseUrl).href)
+      const titles = async () => {
+        const result = await cli(
+          '-s',
+          id,
+          '-e',
+          'console.log((await Promise.all(context.pages().map(p => p.title()))).join(", "))',
+        )
+        expect(result.ok).toBe(true)
+        return result.stdout.trim().split(/\r?\n/).at(-1)
+      }
+      await expect.poll(titles, { timeout: 10_000 }).toBe('[log] Released')
+      expect(await tab.title()).toBe('After release')
+      await disconnect.click()
+      await status.getByText('Disconnected', { exact: true }).waitFor()
+      await connect.click()
+      await status.getByText('2 attached tabs', { exact: true }).waitFor({ timeout: 10_000 })
+    })
+  } finally {
+    await fixture.close()
+  }
+}, 60_000)
 
 test('Connect Local follows eligibility without exposing restricted targets or another session’s tabs', async () => {
   const fixture = await createSimpleServer({

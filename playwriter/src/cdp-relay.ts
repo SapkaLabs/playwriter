@@ -11,6 +11,7 @@ import type {
   ExtensionEventMessage,
   UpdateTabGroupResult,
   CloseTabsForKeyResult,
+  ReleaseTabResult,
 } from './protocol.js'
 import {
   DEFAULT_TAB_GROUP_TITLE,
@@ -34,12 +35,19 @@ import os from 'node:os'
 import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import { VERSION, EXTENSION_IDS } from './utils.js'
+import { focusHandoff, focusPageHtml } from './handoff.js'
 import { createCdpLogger, type CdpLogEntry, type CdpLogger } from './cdp-log.js'
 import { appendSessionToWsUrl } from './chrome-discovery.js'
 import * as relayState from './relay-state.js'
 import { createHumanInput, isPacedInput, shouldHumanizeInput } from './human-input.js'
 import { WebSocket as NodeWebSocket } from 'ws'
-import { getRemoteDialRetryMs, parseRemoteControlUrl, REMOTE_DIAL_GIVE_UP_MS, type RemoteHelloMessage } from './remote-control.js'
+import {
+  getRemoteDialRetryMs,
+  getRemoteExtensionMethodRejection,
+  parseRemoteControlUrl,
+  REMOTE_DIAL_GIVE_UP_MS,
+  type RemoteHelloMessage,
+} from './remote-control.js'
 import type { CloudAuth } from './cloud-client.js'
 import { recordExecute, trackEvent, type SessionKind } from './telemetry.js'
 import type { ExecutorManager } from './executor.js'
@@ -138,6 +146,11 @@ function isRestrictedTarget(targetInfo: Protocol.Target.TargetInfo): boolean {
 // Only events that no Playwright API depends on. See: https://github.com/remorses/playwriter/issues/96
 // NOTE: *ExtraInfo events feed Playwright's ResponseExtraInfoTracker for request/response.allHeaders().
 // webSocketFrame* events feed page.on('websocket') frame events. Both must be forwarded.
+const MAX_SESSION_NAME_LENGTH = 100
+const MIN_SESSION_IDLE_TIMEOUT_MS = 1_000
+// setTimeout fires at once for longer delays
+const MAX_TIMER_MS = 2_147_483_647
+
 const DEFAULT_EXTENSION_TIMEOUTS = {
   command: 60_000,
   // page.evaluate() and waitForFunction() await a page promise that can take minutes
@@ -516,6 +529,70 @@ export async function startPlayWriterCDPRelayServer({
   }
   // SDK sessions: scripts in several processes may share one tab (skill.md), so their tabs are never private
   const sharedTabSessionIds = new Set<string>()
+  // SDK sessions never run executes, so Playwright keeps its own focus emulation instead of the relay's
+  const sdkSessionIds = new Set<string>()
+
+  // Sessions with idleTimeoutMs outlive the process that created them. Later processes reuse a named
+  // one, and the relay deletes it and closes its tabs once no client was connected for idleTimeoutMs.
+  // See plans/decisions/idle-named-sessions.md.
+  const namedSessions = new Map<string, string>()
+  const idleSessions = new Map<string, { idleTimeoutMs: number; timer?: ReturnType<typeof setTimeout> }>()
+  const namedSessionKey = ({ extensionId, name }: { extensionId: string; name: string }) => `${extensionId}\0${name}`
+
+  function sessionHasClients(sessionId: string): boolean {
+    for (const client of store.getState().playwrightClients.values()) {
+      if (client.sessionId === sessionId) {
+        return true
+      }
+    }
+    return false
+  }
+
+  function stopIdleTimer(sessionId: string) {
+    const idle = idleSessions.get(sessionId)
+    if (idle) {
+      clearTimeout(idle.timer)
+      idle.timer = undefined
+    }
+  }
+
+  // Restarts the countdown. Runs when a session is created or reused and when its last client disconnects.
+  function startIdleTimer(sessionId: string) {
+    const idle = idleSessions.get(sessionId)
+    if (!idle || sessionHasClients(sessionId)) {
+      stopIdleTimer(sessionId)
+      return
+    }
+    clearTimeout(idle.timer)
+    idle.timer = setTimeout(() => {
+      idle.timer = undefined
+      if (sessionHasClients(sessionId)) {
+        return
+      }
+      logger?.log(pc.yellow(`[session ${sessionId}] No client for ${idle.idleTimeoutMs}ms, deleting it and closing its tabs`))
+      deleteSession({ sessionId, closeCreatedTabs: true }).then(
+        ({ warning }) => {
+          if (warning) {
+            logger?.log(pc.yellow(`[session ${sessionId}] ${warning}`))
+          }
+        },
+        (error) => {
+          logger?.error(`[session ${sessionId}] Idle delete failed:`, error)
+        },
+      )
+    }, idle.idleTimeoutMs)
+  }
+
+  // Sync, so a session/new running meanwhile never reuses a session that is being deleted
+  function forgetSession(sessionId: string) {
+    stopIdleTimer(sessionId)
+    idleSessions.delete(sessionId)
+    for (const [key, id] of namedSessions) {
+      if (id === sessionId) {
+        namedSessions.delete(key)
+      }
+    }
+  }
 
   type ForwardCdpParams = {
     method: string
@@ -848,7 +925,7 @@ export async function startPlayWriterCDPRelayServer({
       throw new Error(`Tab ${commandTarget.targetId} belongs to another Playwriter session`)
     }
     // CLI sessions: the relay owns focus emulation, so drop Playwright's own setting
-    const focusSessionId = client?.sessionId && !sharedTabSessionIds.has(client.sessionId) ? client.sessionId : undefined
+    const focusSessionId = client?.sessionId && !sdkSessionIds.has(client.sessionId) ? client.sessionId : undefined
     if (!focusSessionId && clientId && resolvedExtensionId && commandTarget && method === 'Emulation.setFocusEmulationEnabled') {
       const key = `${resolvedExtensionId}\0${commandTarget.sessionId}`
       const holders = persistentFocus.get(key) ?? new Set<string>()
@@ -864,7 +941,7 @@ export async function startPlayWriterCDPRelayServer({
         return {}
       }
       // Closing needs no focus, and a crashed tab never answers the focus command
-      if (executingSessions.has(focusSessionId) && method !== 'Target.closeTarget') {
+      if (executingSessions.has(focusSessionId) && method !== 'Target.closeTarget' && method !== 'Playwriter.releasePage') {
         await focusTab({ extensionId: resolvedExtensionId, tabSessionId: commandTarget.sessionId, cliSessionId: focusSessionId })
       }
     }
@@ -1026,6 +1103,27 @@ export async function startPlayWriterCDPRelayServer({
         throw new Error(
           'context.clearCookies() is not supported: in the user browser it deletes cookies for every site in the profile. Delete cookies by name with Network.deleteCookies on a page CDP session.',
         )
+      }
+
+      // releasePage(page): sent on the page's own session. canSee above already rejected other sessions' tabs.
+      case 'Playwriter.releasePage': {
+        // Reject here too: sending an unknown method would terminate a Tailcat stream.
+        if (conn && relayState.isRemoteExtension(conn)) {
+          throw new Error(getRemoteExtensionMethodRejection('releaseTab')!)
+        }
+        if (!commandTarget || commandTarget.targetInfo.type !== 'page') {
+          throw new Error('releasePage() needs a page attached through Playwriter')
+        }
+        const result = (await sendToExtension({
+          extensionId: resolvedExtensionId,
+          method: 'releaseTab',
+          params: { targetId: commandTarget.targetId },
+        })) as ReleaseTabResult | undefined
+        // Old extensions do not know releaseTab and reply with an empty result
+        if (result?.success !== true) {
+          throw new Error('releasePage() needs a newer Playwriter extension. Update the extension.')
+        }
+        return {}
       }
 
       // Ghost Browser API - forward to extension for chrome.ghostPublicAPI/ghostProxies/projects
@@ -1431,6 +1529,9 @@ export async function startPlayWriterCDPRelayServer({
     '[::1]',
     '::1',
   ])
+  // Name in handoff focus links. Browsers resolve *.localhost to loopback (RFC 6761), but some system
+  // resolvers ask network DNS, so it only opens /handoff/*, never the privileged routes.
+  const HANDOFF_HOST = 'playwriter.localhost'
 
   // Parse the Host header into just the hostname, handling IPv6 brackets and
   // port suffixes. Returns null for missing or malformed values.
@@ -1508,6 +1609,9 @@ export async function startPlayWriterCDPRelayServer({
     if (hostname && ALLOWED_HOSTS.has(hostname)) {
       return next()
     }
+    if (hostname === HANDOFF_HOST && c.req.path.startsWith('/handoff/')) {
+      return next()
+    }
     // Remote clients with a valid token are allowed regardless of Host
     if (hasValidToken(c)) {
       return next()
@@ -1535,6 +1639,16 @@ export async function startPlayWriterCDPRelayServer({
   // pid, instanceId and activeExecutes were added later. Old clients only read version.
   app.get('/version', (c) => {
     return c.json({ version: VERSION, pid: process.pid, instanceId: relayInstanceId, activeExecutes })
+  })
+
+  // Focus links from handoff(): the random handoff token is the secret, so no relay token is needed.
+  // GET only serves the page; the page POSTs, so link prefetchers never move focus.
+  app.get('/handoff/:token', (c) => {
+    return c.html(focusPageHtml())
+  })
+  app.post('/handoff/:token', async (c) => {
+    const focused = await focusHandoff({ token: c.req.param('token') }).catch(() => false)
+    return focused ? c.body(null, 204) : c.text('This handoff has ended', 404)
   })
 
   app.use('/extension/status', requireTokenWhenConfigured)
@@ -1676,7 +1790,8 @@ export async function startPlayWriterCDPRelayServer({
         }
       }
 
-      if (token && !isTokenEqual(new URL(c.req.url, 'http://localhost').searchParams.get('token'))) {
+      if (token && !hasValidToken(c)) {
+        logger?.log(pc.red(`Rejecting ${c.req.path}: invalid or missing token`))
         return c.text('Unauthorized', 401)
       }
       return next()
@@ -1732,6 +1847,9 @@ export async function startPlayWriterCDPRelayServer({
               patchright: clientPatchright,
             })
           })
+          if (clientSessionId) {
+            stopIdleTimer(clientSessionId)
+          }
           const extensionConnection = getExtensionConnection(clientExtensionId)
           const targetCount = extensionConnection?.connectedTargets.size || 0
           logger?.log(
@@ -1984,6 +2102,9 @@ export async function startPlayWriterCDPRelayServer({
             if (holders.size === 0) persistentFocus.delete(key)
           }
           store.setState((s) => relayState.removePlaywrightClient(s, { clientId }))
+          if (clientSessionId) {
+            startIdleTimer(clientSessionId)
+          }
           logger?.log(pc.yellow(`Playwright client disconnected: ${clientId} (${store.getState().playwrightClients.size} remaining)`))
         },
 
@@ -3184,6 +3305,10 @@ export async function startPlayWriterCDPRelayServer({
       tabGroupColor?: string
       /** Connect with Patchright and humanize input on every page (extension or remote-control sessions) */
       patchright?: boolean
+      /** Reuse the live session with this name in the same browser instead of creating one (extension sessions) */
+      name?: string
+      /** Delete the session and close its tabs after this long with no connected client (extension sessions) */
+      idleTimeoutMs?: number
       /** Cloud API credentials for local-to-cloud execution helpers */
       cloudAuth?: CloudAuth
       /** Cloud session tracking metadata (set by CLI when connecting to a cloud browser) */
@@ -3198,8 +3323,26 @@ export async function startPlayWriterCDPRelayServer({
       }
     }
     const patchright = body.patchright === true
+    const sessionName = typeof body.name === 'string' ? body.name.trim() : undefined
+    if (body.name !== undefined && (!sessionName || sessionName.length > MAX_SESSION_NAME_LENGTH)) {
+      return c.json({ error: `name must be a non-empty string of at most ${MAX_SESSION_NAME_LENGTH} characters` }, 400)
+    }
+    const idleTimeoutMs = body.idleTimeoutMs
+    if (
+      idleTimeoutMs !== undefined &&
+      (!Number.isInteger(idleTimeoutMs) || idleTimeoutMs < MIN_SESSION_IDLE_TIMEOUT_MS || idleTimeoutMs > MAX_TIMER_MS)
+    ) {
+      return c.json({ error: `idleTimeoutMs must be an integer from ${MIN_SESSION_IDLE_TIMEOUT_MS} to ${MAX_TIMER_MS}` }, 400)
+    }
+    if ((sessionName || idleTimeoutMs !== undefined) && (body.headless || body.cloud || body.cdpEndpoint || body.remoteControlUrl)) {
+      return c.json({ error: 'name and idleTimeoutMs only work for extension sessions' }, 400)
+    }
     const sessionId = allocateSessionId()
     if (body.client === 'sdk') {
+      sdkSessionIds.add(sessionId)
+    }
+    // Named and idle sessions keep their tabs private: the idle timer only sees the session's own clients
+    if (body.client === 'sdk' && !sessionName && idleTimeoutMs === undefined) {
       sharedTabSessionIds.add(sessionId)
     }
     // Resolve cwd with cross-OS awareness: if CLI runs on Windows and relay on
@@ -3384,26 +3527,41 @@ export async function startPlayWriterCDPRelayServer({
       return c.json({ error: 'tabGroupColor must be one of: grey, blue, red, yellow, green, pink, purple, cyan, orange' }, 400)
     }
     const manager = await getExecutorManager()
-    const executor = manager.getExecutor({
-      sessionId,
-      cwd: cwd || undefined,
-      tabGroup: tabGroup || undefined,
-      tabGroupColor: tabGroupColor || undefined,
-      sessionMetadata: {
-        extensionId: conn.stableKey,
-        browser: conn.info.browser || null,
-        profile: conn.info ? { email: conn.info.email || '', id: conn.info.id || '' } : null,
-      },
-      enableCloudScope: true,
-      cloudAuth: body.cloudAuth,
-      patchright,
-    })
+    // No await from here to the response, so two processes asking for the same name get one session
+    const nameKey = sessionName ? namedSessionKey({ extensionId: conn.stableKey, name: sessionName }) : undefined
+    const reusedId = nameKey ? namedSessions.get(nameKey) : undefined
+    const reused = reusedId ? manager.getSession(reusedId) : null
+    const id = reused && reusedId ? reusedId : sessionId
+    const executor =
+      reused ??
+      manager.getExecutor({
+        sessionId,
+        cwd: cwd || undefined,
+        tabGroup: tabGroup || undefined,
+        tabGroupColor: tabGroupColor || undefined,
+        sessionMetadata: {
+          extensionId: conn.stableKey,
+          browser: conn.info.browser || null,
+          profile: conn.info ? { email: conn.info.email || '', id: conn.info.id || '' } : null,
+        },
+        enableCloudScope: true,
+        cloudAuth: body.cloudAuth,
+        patchright,
+      })
+    if (nameKey) {
+      namedSessions.set(nameKey, id)
+    }
+    if (idleTimeoutMs !== undefined) {
+      idleSessions.set(id, { ...idleSessions.get(id), idleTimeoutMs })
+    }
+    // The caller connects right after this response; a full countdown covers that gap
+    startIdleTimer(id)
     const metadata = executor.getSessionMetadata()
     return c.json({
-      id: sessionId,
+      id,
       mode: 'extension' as const,
       // SDK connections send this back on delete, so a stale close cannot delete another session
-      ownershipKey: ownershipKey(sessionId),
+      ownershipKey: ownershipKey(id),
       extensionId: metadata.extensionId,
       browser: metadata.browser,
       profile: metadata.profile,
@@ -3411,7 +3569,11 @@ export async function startPlayWriterCDPRelayServer({
       // Echoed so the CLI can detect relays that don't support tab groups
       tabGroup: executor.getTabGroup(),
       tabGroupColor: executor.getTabGroupColor(),
-      patchright,
+      patchright: executor.getSessionInfo({ id }).patchright,
+      // Echoed so the SDK can detect relays without named or idle sessions
+      name: sessionName,
+      idleTimeoutMs: idleSessions.get(id)?.idleTimeoutMs,
+      reused: Boolean(reused),
     })
   })
 
@@ -3536,6 +3698,58 @@ export async function startPlayWriterCDPRelayServer({
     return c.json(executor.getSessionInfo({ id: sessionId }))
   })
 
+  async function deleteSession({
+    sessionId,
+    closeCreatedTabs,
+  }: {
+    sessionId: string
+    closeCreatedTabs: boolean
+  }): Promise<{ warning?: string }> {
+    forgetSession(sessionId)
+    const manager = await getExecutorManager()
+    const executor = manager.getSession(sessionId)
+    if (!executor) {
+      return {}
+    }
+    const extensionId = executor.getSessionMetadata().extensionId
+    // The extension tracks tab ownership: tabs a session creates (and their popups) carry its
+    // ownership key. Old extensions reply `{id}` with no result, so tabs stay open.
+    let closeTabsWarning: string | undefined
+    if (closeCreatedTabs && extensionId) {
+      try {
+        const result = (await sendToExtension({
+          extensionId,
+          method: 'closeTabsForKey',
+          params: { key: ownershipKey(sessionId) },
+          timeout: 10000,
+        })) as CloseTabsForKeyResult | undefined
+        if (result?.success !== true) {
+          closeTabsWarning = 'Your Playwriter extension is too old to close session tabs. Update the extension.'
+        }
+      } catch (error) {
+        closeTabsWarning = `Could not close session tabs: ${error instanceof Error ? error.message : String(error)}`
+      }
+    }
+
+    await manager.deleteExecutor(sessionId)
+
+    // Close the remote-control tunnel dial when its last session goes away
+    releaseRemoteDialForSession(sessionId)
+
+    // If this was a cloud-backed session, stop the VM only if no other
+    // relay session is still using the same cloud VM (reference counting).
+    const cloudTracking = cloudSessionTracking.get(sessionId)
+    if (cloudTracking) {
+      const shouldStopVm = !hasOtherCloudReferences(sessionId, cloudTracking.cloudSessionId)
+      cloudSessionTracking.delete(sessionId)
+      persistCloudSessions()
+      if (shouldStopVm) {
+        disconnectCloudVm(cloudTracking)
+      }
+    }
+    return { warning: closeTabsWarning }
+  }
+
   app.post('/cli/session/delete', async (c) => {
     try {
       const body: { sessionId: string | number; closeCreatedTabs?: boolean; ownershipKey?: string } =
@@ -3555,44 +3769,8 @@ export async function startPlayWriterCDPRelayServer({
         return c.json({ error: `Session ${sessionId} belongs to another relay start; nothing deleted` }, 409)
       }
 
-      const extensionId = executor.getSessionMetadata().extensionId
-      // The extension tracks tab ownership: tabs a session creates (and their popups) carry its
-      // ownership key. Old extensions reply `{id}` with no result, so tabs stay open.
-      let closeTabsWarning: string | undefined
-      if (body.closeCreatedTabs && extensionId) {
-        try {
-          const result = (await sendToExtension({
-            extensionId,
-            method: 'closeTabsForKey',
-            params: { key: ownershipKey(sessionId) },
-            timeout: 10000,
-          })) as CloseTabsForKeyResult | undefined
-          if (result?.success !== true) {
-            closeTabsWarning = 'Your Playwriter extension is too old to close session tabs. Update the extension.'
-          }
-        } catch (error) {
-          closeTabsWarning = `Could not close session tabs: ${error instanceof Error ? error.message : String(error)}`
-        }
-      }
-
-      await manager.deleteExecutor(sessionId)
-
-      // Close the remote-control tunnel dial when its last session goes away
-      releaseRemoteDialForSession(sessionId)
-
-      // If this was a cloud-backed session, stop the VM only if no other
-      // relay session is still using the same cloud VM (reference counting).
-      const cloudTracking = cloudSessionTracking.get(sessionId)
-      if (cloudTracking) {
-        const shouldStopVm = !hasOtherCloudReferences(sessionId, cloudTracking.cloudSessionId)
-        cloudSessionTracking.delete(sessionId)
-        persistCloudSessions()
-        if (shouldStopVm) {
-          disconnectCloudVm(cloudTracking)
-        }
-      }
-
-      return c.json({ success: true, warning: closeTabsWarning })
+      const { warning } = await deleteSession({ sessionId, closeCreatedTabs: Boolean(body.closeCreatedTabs) })
+      return c.json({ success: true, warning })
     } catch (error: any) {
       logger?.error('Delete session endpoint error:', error)
       return c.json({ error: error.message }, 500)
@@ -3966,6 +4144,12 @@ export async function startPlayWriterCDPRelayServer({
       })
       clearInterval(cloudIdleInterval)
       clearInterval(headlessIdleInterval)
+      for (const sessionId of idleSessions.keys()) {
+        stopIdleTimer(sessionId)
+      }
+      // Client sockets close after this and would start the timers again
+      idleSessions.clear()
+      namedSessions.clear()
       cloudSessionTracking.clear()
       persistCloudSessions() // Remove the file on graceful shutdown
       server.close()

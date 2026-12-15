@@ -14,6 +14,8 @@ import {
   js,
 } from './test-utils.js'
 import { startPlayWriterCDPRelayServer } from './cdp-relay.js'
+import { chromium } from '@xmorse/playwright-core'
+import { getCdpUrl } from './utils.js'
 import './test-declarations.js'
 
 const TEST_PORT = 19972
@@ -472,6 +474,147 @@ describe('Session tab groups', () => {
     })
     const cleaned = await waitForGroups((g) => !g.some((group) => group.title === 'agent-shared'))
     expect(cleaned.some((g) => g.title === 'agent-shared')).toBe(false)
+  }, 60000)
+
+  it('a named idle session outlives disconnects, is reused by name, keeps its tabs private and closes them when idle', async () => {
+    const newNamedSession = async () => {
+      const response = await fetch(`${SERVER_URL}/cli/session/new`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ client: 'sdk', name: 'idle-test', idleTimeoutMs: 1000, tabGroup: 'agent-idle' }),
+      })
+      return (await response.json()) as { id: string; idleTimeoutMs?: number; reused?: boolean }
+    }
+    const connect = (sessionId: string) => {
+      return chromium.connectOverCDP(getCdpUrl({ port: TEST_PORT, sessionId, tabGroup: 'agent-idle' }))
+    }
+
+    const first = await newNamedSession()
+    const firstBrowser = await connect(first.id)
+    const page = await firstBrowser.contexts()[0].newPage()
+    await page.goto('about:blank')
+    await page.evaluate(() => {
+      document.title = 'idle-tab'
+    })
+    await firstBrowser.close()
+
+    // the next process gets the same session and still finds the tab
+    const second = await newNamedSession()
+    const secondBrowser = await connect(second.id)
+    const titles = await Promise.all(secondBrowser.contexts()[0].pages().map((p) => p.title()))
+
+    const otherSession = await fetch(`${SERVER_URL}/cli/session/new`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ tabGroup: 'agent-other' }),
+    }).then(async (response) => ((await response.json()) as { id: string }).id)
+    const otherTitles = await executeCli({
+      sessionId: otherSession,
+      code: js`return JSON.stringify(await Promise.all(context.pages().map((p) => p.title())))`,
+    })
+    await secondBrowser.close()
+
+    expect({
+      sameSession: second.id === first.id,
+      idleTimeoutMs: first.idleTimeoutMs,
+      reused: [first.reused, second.reused],
+      seenByReuse: titles.includes('idle-tab'),
+      seenByOtherSession: otherTitles.text.includes('idle-tab'),
+    }).toMatchInlineSnapshot(`
+      {
+        "idleTimeoutMs": 1000,
+        "reused": [
+          false,
+          true,
+        ],
+        "sameSession": true,
+        "seenByOtherSession": false,
+        "seenByReuse": true,
+      }
+    `)
+
+    const groups = await waitForGroups((g) => !g.some((group) => group.title === 'agent-idle'))
+    expect(groups.some((g) => g.title === 'agent-idle')).toBe(false)
+    const { sessions } = (await fetch(`${SERVER_URL}/cli/sessions`).then((r) => r.json())) as { sessions: Array<{ id: string }> }
+    expect(sessions.some((s) => s.id === first.id)).toBe(false)
+
+    await fetch(`${SERVER_URL}/cli/session/delete`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ sessionId: otherSession, closeCreatedTabs: true }),
+    })
+  }, 60000)
+
+  it('releasePage leaves the tab open, detached and ungrouped, and hidden from later sessions', async () => {
+    const newSession = async () => {
+      const response = await fetch(`${SERVER_URL}/cli/session/new`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ tabGroup: 'agent-release' }),
+      })
+      return ((await response.json()) as { id: string }).id
+    }
+    const sessionId = await newSession()
+    const released = await executeCli({
+      sessionId,
+      code: js`
+        const page = await context.newPage();
+        await page.goto('about:blank');
+        await page.evaluate(() => { document.title = 'released' });
+        await releasePage({ page });
+        return page.isClosed();
+      `,
+    })
+    expect(released.text).toMatchInlineSnapshot(`"[return value] true"`)
+
+    const groups = await waitForGroups((g) => !g.some((group) => group.title === 'agent-release'))
+    expect(groups.some((g) => g.title === 'agent-release')).toBe(false)
+    const serviceWorker = await getExtensionServiceWorker(testCtx!.browserContext)
+    const tab = await serviceWorker.evaluate(async () => {
+      const [tab] = await chrome.tabs.query({ title: 'released' })
+      // getTargets() also counts the test harness CDP connection, so probe with our own attach:
+      // it fails while this extension is attached
+      const probe = (tabId: number) => {
+        return chrome.debugger.attach({ tabId }, '1.3').then(
+          () => chrome.debugger.detach({ tabId }).then(() => 'free'),
+          () => 'attached',
+        )
+      }
+      const [attachedTabId] = globalThis.getExtensionState().tabs.keys()
+      return {
+        open: Boolean(tab),
+        tracked: globalThis.getExtensionState().tabs.has(tab.id!),
+        released: await probe(tab.id!),
+        stillAttachedTab: await probe(attachedTabId),
+      }
+    })
+    expect(tab).toMatchInlineSnapshot(`
+      {
+        "open": true,
+        "released": "free",
+        "stillAttachedTab": "attached",
+        "tracked": false,
+      }
+    `)
+
+    const later = await newSession()
+    const pages = await executeCli({
+      sessionId: later,
+      code: js`return JSON.stringify(await Promise.all(context.pages().map((p) => p.title())))`,
+    })
+    expect(pages.text).not.toContain('released')
+
+    await serviceWorker.evaluate(async () => {
+      const [tab] = await chrome.tabs.query({ title: 'released' })
+      await chrome.tabs.remove(tab.id!)
+    })
+    for (const id of [sessionId, later]) {
+      await fetch(`${SERVER_URL}/cli/session/delete`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ sessionId: id, closeCreatedTabs: true }),
+      })
+    }
   }, 60000)
 
   it('a session sees only its own tabs and popups plus toggled tabs, also after reconnecting', async () => {

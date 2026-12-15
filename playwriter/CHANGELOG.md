@@ -1,5 +1,87 @@
 # Changelog
 
+## 0.15.1
+
+1. **Tabs of `sessionName`/`idleTimeoutMs` sessions keep focus emulation**: the page sees `document.hasFocus()` true and a visible document, so bot checks like Cloudflare's "Just a moment" page finish in the background tab, as they do for other SDK sessions.
+## 0.15.0
+
+1. **SDK tabs close themselves when no process uses them**: `connectViaExtension` takes `sessionName` and `idleTimeoutMs`. CLIs that run one process per command reuse one relay session and its tab between runs. `close()` only disconnects, and the relay closes the session's tabs once no process was connected for `idleTimeoutMs`.
+
+   ```ts
+   await using connection = await connectViaExtension({
+     tabGroup: 'shop',
+     sessionName: 'shop', // later processes reuse this session and its tab
+     idleTimeoutMs: 60_000, // the tab closes 60s after the last run
+   })
+   const context = connection.browser.contexts()[0]
+   const page = context.pages().find((p) => p.url() === 'https://shop.example/') ?? (await context.newPage())
+   ```
+
+   Tabs of such a session are visible only to its connections, so other agents cannot use them or keep them open. A relay restart forgets the session and leaves its tabs open. Docs: https://playwriter.dev/docs/sessions#closing-idle-tabs-automatically
+
+2. **`editor.edit()` and `editor.write()` throw on JavaScript syntax errors**, also with `dryRun: true`. Before, they returned `{ success: true }`, the page kept the old code, and `editor.read()` showed the broken code as if it was applied. If the edited script throws while it runs, that error is reported too.
+
+3. **Docs: attach to a hosted Chrome over authenticated CDP** and inspect its existing tabs.
+## 0.14.0
+
+1. **`handoff` cards always have a Done button, and Done is how the agent resumes**: `handoff` drops the `manual` option and `waitForHandoff` drops `until`. `waitForHandoff` returns when the user presses Done and throws when they close the card. It no longer polls the page, so check the page yourself after it returns.
+
+   ```js
+   const { link } = await handoff({ page: state.page, message: 'Sign in to Discord with your own account.' })
+   // send the link in chat, then wait in a background execute with a long --timeout
+   await waitForHandoff({ page: state.page }) // returns on Done, throws on close
+   ```
+
+   Done and close both fade the card out right away, even when no `waitForHandoff` is running, and the card no longer comes back after a navigation. A `waitForHandoff` started after the click returns (Done) or throws (close) at once. The skill now tells agents to send the link first and wait only in the background, so the user always sees the link.
+
+2. **Warning for long fixed waits, and faster scraping in the skill**: execute prints a `[WARNING]` when `waitForTimeout()` calls in one call add up to more than 3s, with the waits to use instead. The skill teaches waiting for text on unknown pages (`page.waitForFunction`, `getByText(regex).waitFor()`), `Promise.all([page.waitForResponse(...), click()])` around clicks, reading shop data from the site's own JSON (Shopify `/cart.js`, WooCommerce Store API), and running known flows in one call with parallel tabs.
+
+## 0.13.0
+
+1. **Hand the tab to the user with `handoff()`**: for a step only the user can do, like a sign-in, a 2FA code, a captcha or a phone approval. `handoff` shows a Playwriter card in the tab without stealing focus and returns a link for the chat. Opening the link brings the tab to the front and scrolls to the step.
+
+   ```js
+   const { link } = await handoff({ page: state.page, message: 'Sign in to Discord with your own account.' })
+   await handoff({ page: state.page, message: 'Enter the 6-digit code.', target: state.page.locator('#otp') }) // rings the field
+   await handoff({ page: state.page, message: 'Approve the sign-in on your phone.', manual: true }) // adds a Done button
+
+   await waitForHandoff({ page: state.page, until: /\/channels\/@me/ }) // URL RegExp, or a function run in the page
+   await waitForHandoff({ page: state.page }) // manual: waits for Done
+   await clearHandoff({ page: state.page }) // remove the card without waiting
+   ```
+
+   The card shows one line saying what to do, in the top-right corner or beside a `target` element with a ring around it. If the user closes the card with its X, `waitForHandoff` throws so the agent can ask in chat. The card works on pages with a strict CSP and Trusted Types, lets clicks through, follows the system light or dark mode, and comes back after navigations until the handoff ends.
+
+   Watch how it works: https://playwriter.dev/assets/handoff-explainer.mp4
+
+2. **`releasePage({ page })` hands a tab back to the user without closing it**: the tab stays open, Playwriter detaches the debugger from it and takes it out of the tab group, and no session can see it anymore. Chrome hides the "started debugging this browser" banner once no tab is attached. For Playwright the page is closed. It is a global in `execute` and an export of the `playwriter` package:
+
+   ```ts
+   import { releasePage } from 'playwriter'
+
+   await releasePage({ page })
+   ```
+
+   Needs extension 0.0.180 or newer. With an older extension `releasePage` throws and the tab stays attached.
+
+3. **`Authorization: Bearer <token>` on the `/cdp` WebSocket**: with `playwriter serve --token`, the `/cdp` WebSocket only read the token from `?token=`, where other local users can read it with `ps`. The relay now also accepts the header, like the HTTP routes do. `?token=` keeps working, and a traforo tunnel still needs it.
+
+   ```ts
+   const browser = await chromium.connectOverCDP('ws://127.0.0.1:19988/cdp/session1', {
+     headers: { Authorization: `Bearer ${process.env.PLAYWRITER_TOKEN}` },
+   })
+   ```
+
+4. **Agents use headless Chrome only when the user asks**: the skill, the CLI `--browser` help and the MCP `session_new` description say this. The skill also says to never use headless on live production sites like x.com, Google or Reddit unless asked.
+
+5. **Attach Playwriter's own pages with an icon click**: extension 0.0.175 blocked every `chrome-extension://` page, so a click on the welcome or tutorial page did nothing. Now a user click attaches the tab. Agents still cannot open or navigate to these pages, and automatic attach paths (popups, tabs dragged into a Playwriter group) still skip them. Remote control peers cannot send commands to a tab attached this way.
+
+6. **Tabs attach reliably when another extension's iframe is still loading**: pages with iframes from extensions like LastPass or 1Password could fail to attach with "Cannot access a chrome-extension:// URL of different extension". The extension now removes these iframes before every attach attempt, not only after a failed attach.
+
+7. **The extension no longer keeps Chrome busy when pages change their title**: every tab update made the extension set the icon, title and badge of every open tab again. With 20 tabs that update their title every second, Chrome used about 1.5 CPU cores and attaching a new tab could time out. Now only the tabs whose state changed are updated. Icons, titles and badges look the same as before.
+
+8. **`editor.edit()` writes `newString` as is**: a `newString` with `$$`, `$&`, `` $` `` or `$'` was rewritten. `$$('a')` became `$('a')` and `$&` became the replaced text.
+
 ## 0.12.0
 
 1. **MCP sessions work like the CLI**: the MCP now runs code in relay sessions. MCP tabs belong to their session, survive relay upgrades and show in `playwriter session list`. Cancelling a tool call in the client stops the running execute. New MCP tools:
